@@ -70,8 +70,4 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 只编译、不打安装包：`build.bat`，然后运行 `dist\stage\TaskbarBattery.exe`。
 
-`publish` 和 `dist` 不提交。
-
-## 许可
-
-界面和设备读取都在这个仓库里。协议格式参照 BatteryHub 的驱动源码，源码在 <https://github.com/krisgfx9/Wireless-Device-Battery-Monitor>，GPL-3.0。
+`dist` 不提交。
