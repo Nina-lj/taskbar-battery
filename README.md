@@ -8,7 +8,7 @@ Windows 任务栏上的电量条。贴在通知区左边，每个设备一个图
 
 鼠标、键盘、耳机、手柄。连接方式不限：蓝牙、2.4 GHz 接收器、有线。
 
-电量协议写在这个仓库的 C++ 里（`src`），不运行别人的程序。报告格式参照 [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) 的 `src/drivers`。
+电量协议写在这个仓库的 C++ 里（`src`），不运行别人的程序。
 
 已经接上的：
 
