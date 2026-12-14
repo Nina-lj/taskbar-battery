@@ -18,6 +18,7 @@ static class Snapshot
     static readonly object Gate = new();
     static List<DeviceView> _hid = [];
     static List<DeviceView> _xbox = [];
+    static List<DeviceView> _bluetooth = [];
 
     public static void SetHid(List<DeviceView> devices)
     {
@@ -37,11 +38,25 @@ static class Snapshot
         }
     }
 
+    public static void SetBluetooth(List<DeviceView> devices)
+    {
+        lock (Gate)
+        {
+            var known = _hid.Concat(_xbox).ToList();
+            _bluetooth = devices.Where(device => !known.Any(other => Overlap(other.Name, device.Name))).ToList();
+            Publish();
+        }
+    }
+
+    static bool Overlap(string left, string right) =>
+        left.Length >= 3 && right.Length >= 3 &&
+        (left.Contains(right, StringComparison.OrdinalIgnoreCase) || right.Contains(left, StringComparison.OrdinalIgnoreCase));
+
     static readonly Dictionary<string, DeviceView> Seen = new();
 
     public static List<DeviceView> Copy()
     {
-        lock (Gate) return [.._hid, .._xbox];
+        lock (Gate) return [.._hid, .._xbox, .._bluetooth];
     }
 
     public static List<DeviceView> ForStrip()
@@ -112,6 +127,18 @@ static class Snapshot
     }
 
     static readonly System.Text.Json.JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+}
+
+static class DeviceGlyph
+{
+    public static char For(DeviceView device) => device.Kind switch
+    {
+        "mouse" => '\uE962',
+        "keyboard" => '\uE765',
+        "headset" => '\uE7F6',
+        "bluetooth" => '\uE702',
+        _ => '\uE7FC',
+    };
 }
 
 static class Paths

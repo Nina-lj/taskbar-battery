@@ -461,8 +461,7 @@ sealed class TaskbarStrip : IDisposable
         return new Point((short)(packed & 0xFFFF), (short)((packed >> 16) & 0xFFFF));
     }
 
-    static string Glyph(DeviceView device) =>
-        (device.Kind == "mouse" ? GlyphMouse : GlyphGamepad).ToString();
+    static string Glyph(DeviceView device) => DeviceGlyph.For(device).ToString();
 
     static Font TextFont(int px) => new("Segoe UI Variable Text", px, FontStyle.Regular, GraphicsUnit.Pixel);
 

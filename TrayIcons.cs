@@ -73,7 +73,7 @@ static class TrayIcons
         {
             using var font = new Font(Os.IconFont, 18, FontStyle.Regular, GraphicsUnit.Pixel);
             using var brush = new SolidBrush(Color.White);
-            char glyph = device.Kind == "mouse" ? '\uE962' : '\uE7FC';
+            char glyph = DeviceGlyph.For(device);
             g.DrawString(glyph.ToString(), font, brush, 6, 4);
             if (device.Percent is int n)
             {

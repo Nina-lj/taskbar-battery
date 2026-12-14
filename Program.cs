@@ -17,12 +17,26 @@ static class Program
             AttachConsole(-1);
             XboxReader.Arm();
             Thread.Sleep(500);
-            var devices = new List<DeviceView>();
-            devices.AddRange(SoraV3Reader.Read());
-            devices.AddRange(DualSenseWatcher.Read());
-            devices.AddRange(XboxReader.Read());
-            Snapshot.SetHid(devices.Where(d => d.Kind != "xbox").ToList());
-            Snapshot.SetXbox(devices.Where(d => d.Kind == "xbox").ToList());
+            var sora = SoraV3Reader.Read();
+            List<DeviceView> devices;
+            if (HubBattery.Available)
+            {
+                devices = HubBattery.Merge(sora, HubBattery.Read());
+                Snapshot.SetHid(devices);
+                Snapshot.SetXbox([]);
+                Snapshot.SetBluetooth([]);
+            }
+            else
+            {
+                var pads = DualSenseWatcher.Read();
+                var xbox = XboxReader.Read();
+                var vendors = VendorBattery.Read();
+                var bluetooth = BluetoothBattery.Read();
+                devices = [..sora, ..pads, ..xbox, ..vendors, ..bluetooth];
+                Snapshot.SetHid(sora.Concat(pads).Concat(vendors).ToList());
+                Snapshot.SetXbox(xbox);
+                Snapshot.SetBluetooth(bluetooth);
+            }
             Console.Out.WriteLine(JsonSerializer.Serialize(devices, new JsonSerializerOptions { WriteIndented = true }));
             return;
         }
@@ -82,6 +96,7 @@ sealed class TrayContext : ApplicationContext
     readonly NotifyIcon _icon;
     readonly System.Windows.Forms.Timer _ui = new() { Interval = 1000 };
     int _hidBusy;
+    int _btBusy;
     List<DeviceView> _sora = [];
 
     public TrayContext()
@@ -103,6 +118,7 @@ sealed class TrayContext : ApplicationContext
         _host.Sync();
         PollHid();
         PollXbox();
+        PollBluetooth();
     }
 
     void UiTick()
@@ -112,6 +128,7 @@ sealed class TrayContext : ApplicationContext
         {
             PollHid();
             PollXbox();
+            PollBluetooth();
         }
         var all = Snapshot.Copy();
         var shown = Snapshot.ForStrip();
@@ -120,7 +137,11 @@ sealed class TrayContext : ApplicationContext
         IdleWatch.Check(all);
         if (Settings.Current.NowPlaying) _ = NowPlaying.PollAsync();
         TrayIcons.Sync(shown, Settings.Current.Style is "tray" or "trayicon");
-        string tip = string.Join("  ", shown.Select(d => $"{d.Name} {(d.Percent is int n ? n + "%" : "—")}"));
+        string tip = string.Join("  ", shown.Select(d =>
+        {
+            string level = d.Percent is int n ? n + "%" : "—";
+            return d.Via.Contains(',') ? $"{d.Name} {level} ({d.Via})" : $"{d.Name} {level}";
+        }));
         _icon.Text = tip.Length == 0 ? "任务栏电量" : tip.Length > 120 ? tip[..120] : tip;
     }
 
@@ -132,9 +153,19 @@ sealed class TrayContext : ApplicationContext
             try
             {
                 _sora = SoraV3Reader.Read();
-                var list = new List<DeviceView>(_sora);
-                list.AddRange(DualSenseWatcher.Read());
-                Snapshot.SetHid(list);
+                if (HubBattery.Available)
+                {
+                    Snapshot.SetHid(HubBattery.Merge(_sora, HubBattery.Read()));
+                    Snapshot.SetXbox([]);
+                    Snapshot.SetBluetooth([]);
+                }
+                else
+                {
+                    var list = new List<DeviceView>(_sora);
+                    list.AddRange(DualSenseWatcher.Read());
+                    list.AddRange(VendorBattery.Read());
+                    Snapshot.SetHid(list);
+                }
             }
             catch (Exception ex)
             {
@@ -149,8 +180,21 @@ sealed class TrayContext : ApplicationContext
 
     void PollXbox()
     {
+        if (HubBattery.Available) return;
         try { Snapshot.SetXbox(XboxReader.Read()); }
         catch (Exception ex) { Log.Write("xbox: " + ex.Message); }
+    }
+
+    void PollBluetooth()
+    {
+        if (HubBattery.Available) return;
+        if (Interlocked.Exchange(ref _btBusy, 1) == 1) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { Snapshot.SetBluetooth(BluetoothBattery.Read()); }
+            catch (Exception ex) { Log.Write("bt: " + ex.Message); }
+            finally { Interlocked.Exchange(ref _btBusy, 0); }
+        });
     }
 
     protected override void ExitThreadCore()
