@@ -24,24 +24,30 @@ Windows 任务栏电量条。紧挨通知区显示设备图标和百分比，充
 
 左键点某个设备打开它的电量历史。滚轮调节主音量。设置在 `%LOCALAPPDATA%\TaskbarBattery\config.json`。开机启动写在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TaskbarBattery`。
 
+## 系统
+
+64 位 Windows 10 2004（10.0.19041）或更新，包括 Windows 10 22H2 和 Windows 11。需要 [.NET 8 桌面运行时](https://dotnet.microsoft.com/download/dotnet/8.0)。安装包在缺少运行时的时候会下载它，这一下要管理员。
+
 ## 安装
 
-把 `dist\TaskbarBattery-1.0.0-Setup.exe` 发给别人。安装包不带 .NET 运行时。对方已经装过 .NET 8 桌面运行时就直接装；没有的话，安装过程会下载官方运行时（这一下要管理员）。默认装到 `%LOCALAPPDATA%\Programs\TaskbarBattery`，向导里可以改路径，不需要管理员。开始菜单有「任务栏电量」，桌面快捷方式默认创建。装完会启动，并写入当前用户的开机启动。卸载会删掉开机启动项，`%LOCALAPPDATA%\TaskbarBattery` 里的设置和电量历史留着。
+安装包不放在仓库里，用下面的「构建」生成 `dist\TaskbarBattery-1.0.0-Setup.exe`。
 
-需要 64 位 Windows 10 2004（10.0.19041）或更新，包括 Windows 10 22H2 和 Windows 11。
+向导可以选择安装路径，默认是 `%LOCALAPPDATA%\Programs\TaskbarBattery`，不需要管理员。开始菜单有「任务栏电量」。桌面快捷方式默认勾选。装完会启动，并写入当前用户的开机启动。卸载会删掉开机启动项。`%LOCALAPPDATA%\TaskbarBattery` 里的设置和电量历史留着。
 
 ## 构建
 
-```powershell
-dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o E:\Projects\taskbar-battery\publish
-```
-
-这是本机调试用的，依赖已安装的 .NET 8 桌面运行时。运行 `E:\Projects\taskbar-battery\publish\TaskbarBattery.exe`。`--once` 把当前读数打到控制台和 `%LOCALAPPDATA%\TaskbarBattery\status.json`，然后退出。
-
-安装包：
+本机调试，依赖已安装的 .NET 8 桌面运行时：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File E:\Projects\taskbar-battery\installer\build.ps1
+dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
 ```
 
-需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)。产物是 `dist\TaskbarBattery-1.0.0-Setup.exe`。
+运行 `publish\TaskbarBattery.exe`。`--once` 把当前读数打到控制台和 `%LOCALAPPDATA%\TaskbarBattery\status.json`，然后退出。
+
+安装包需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+产物是 `dist\TaskbarBattery-1.0.0-Setup.exe`。`publish` 和 `dist` 不提交。
