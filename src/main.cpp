@@ -1,6 +1,7 @@
 #include "app.h"
 #include "version.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -16,24 +17,67 @@ namespace {
 NOTIFYICONDATAW g_nid{};
 HICON g_icon = nullptr;
 int64_t g_nextPoll = 0;
+int64_t g_kicks[3] = {};
+int64_t g_lastKick = 0;
+int64_t g_tipAt = -1;
 std::atomic<bool> g_polling{false};
+std::atomic<bool> g_again{false};
 
-void PollOnce() {
-    if (g_polling.exchange(true)) return;
+void PollOnce(bool force = false) {
+    if (g_polling.exchange(true)) {
+        if (force) g_again = true;
+        return;
+    }
     std::thread([] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        auto devices = CollectDevices();
-        SetSnapshot(devices);
-        HistoryObserve(devices);
-        if (HWND hwnd = StripHwnd()) PostMessageW(hwnd, kSnapshotMsg, 0, 0);
+        do {
+            auto devices = CollectDevices();
+            SetSnapshot(devices);
+            HistoryObserve(devices);
+            if (HWND hwnd = StripHwnd()) PostMessageW(hwnd, kSnapshotMsg, 0, 0);
+        } while (g_again.exchange(false));
         CoUninitialize();
         g_polling = false;
+        if (g_again.exchange(false)) PollOnce(true);
     }).detach();
+}
+
+void Kick() {
+    int64_t now = NowMs();
+    if (!g_kicks[0]) g_kicks[0] = now + 1500;
+    g_kicks[1] = now + 5000;
+    g_kicks[2] = now + 12000;
+}
+
+int64_t NextDeadline() {
+    int64_t next = g_nextPoll;
+    for (int64_t at : g_kicks)
+        if (at) next = std::min(next, std::max(at, g_lastKick + 3000));
+    return next;
+}
+
+void RunDeadlines() {
+    int64_t now = NowMs();
+    bool due = false;
+    for (int64_t& at : g_kicks)
+        if (at && now >= at && now >= g_lastKick + 3000) {
+            at = 0;
+            due = true;
+        }
+    if (due) {
+        LogLine(L"device change: poll");
+        g_lastKick = now;
+        g_nextPoll = now + Cfg().pollSeconds * 1000LL;
+        PollOnce(true);
+    } else if (now >= g_nextPoll) {
+        g_nextPoll = now + Cfg().pollSeconds * 1000LL;
+        PollOnce();
+    }
 }
 
 }  // namespace
 
-void PollNow() { PollOnce(); }
+void PollNow() { PollOnce(true); }
 bool PollBusy() { return g_polling; }
 
 namespace {
@@ -371,15 +415,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     PollOnce();
     g_nextPoll = NowMs() + Cfg().pollSeconds * 1000LL;
     if (UnixNow() - UpdateSeen() >= 6 * 3600) UpdateCheck(false);
+    WatchDevices(GetCurrentThreadId());
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-        if (NowMs() >= g_nextPoll) {
-            PollOnce();
+    MSG msg{};
+    for (bool running = true; running;) {
+        int64_t wait = std::max<int64_t>(0, NextDeadline() - NowMs());
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, (DWORD)std::min<int64_t>(wait, 60000), QS_ALLINPUT);
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = false;
+                break;
+            }
+            if (!msg.hwnd && msg.message == kDeviceChanged) {
+                Kick();
+                WatchRadio();
+                continue;
+            }
+            if (!msg.hwnd && msg.message == kRadioChanged) {
+                WatchRadio();
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        RunDeadlines();
+        if (SnapshotAt() != g_tipAt) {
+            g_tipAt = SnapshotAt();
             TrayTip();
-            g_nextPoll = NowMs() + Cfg().pollSeconds * 1000LL;
         }
     }
     Shell_NotifyIconW(NIM_DELETE, &g_nid);

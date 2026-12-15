@@ -166,6 +166,11 @@ int64_t SnapshotAt();
 std::vector<Device> CopySnapshot();
 std::vector<Device> StripDevices();
 void PollNow();
+
+constexpr UINT kDeviceChanged = WM_APP + 20;
+constexpr UINT kRadioChanged = WM_APP + 21;
+void WatchDevices(DWORD thread);
+void WatchRadio();
 bool PollBusy();
 
 int OsBuild();

@@ -15,7 +15,7 @@ for %%D in ("%CXX%") do set BIN=%%~dpD
 "%BIN%windres.exe" -I"%ROOT%src" -c 65001 -O coff "%ROOT%src\app.rc" -o "%ROOT%dist\stage\app.res.o"
 if errorlevel 1 exit /b 1
 "%CXX%" -std=c++20 -O2 -municode -mwindows -DUNICODE -D_UNICODE -I"%ROOT%src" "%ROOT%dist\stage\app.res.o" ^
-  "%ROOT%src\main.cpp" "%ROOT%src\strip.cpp" "%ROOT%src\flyout.cpp" "%ROOT%src\menu.cpp" "%ROOT%src\state.cpp" ^
+  "%ROOT%src\main.cpp" "%ROOT%src\watch.cpp" "%ROOT%src\strip.cpp" "%ROOT%src\flyout.cpp" "%ROOT%src\menu.cpp" "%ROOT%src\state.cpp" ^
   "%ROOT%src\hid.cpp" "%ROOT%src\poll.cpp" "%ROOT%src\log.cpp" "%ROOT%src\settings.cpp" ^
   "%ROOT%src\sora.cpp" "%ROOT%src\dualsense.cpp" "%ROOT%src\xbox.cpp" "%ROOT%src\btdev.cpp" ^
   "%ROOT%src\audio_mix.cpp" "%ROOT%src\vendors.cpp" "%ROOT%src\catalog.cpp" "%ROOT%src\mice.cpp" ^

@@ -16,7 +16,7 @@ if (-not $cxx) {
 $stage = Join-Path $root "dist\stage"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $src = @(
-    "main","strip","flyout","menu","state","hid","poll","log","settings","sora","dualsense","xbox","btdev",
+    "main","watch","strip","flyout","menu","state","hid","poll","log","settings","sora","dualsense","xbox","btdev",
     "audio_mix","vendors","catalog","mice","audio_drv","more"
 ) | ForEach-Object { Join-Path $root "src\$_.cpp" }
 $res = Join-Path $stage "app.res.o"
