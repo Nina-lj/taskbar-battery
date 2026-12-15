@@ -1,10 +1,11 @@
 #include <winver.h>
+#include "version.h"
 
 APPICON ICON "../app.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION TB_VERSION_MAJOR,TB_VERSION_MINOR,TB_VERSION_PATCH,0
+PRODUCTVERSION TB_VERSION_MAJOR,TB_VERSION_MINOR,TB_VERSION_PATCH,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,9 +15,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "TaskbarBattery"
             VALUE "FileDescription", "任务栏电量"
-            VALUE "FileVersion", "1.0.0"
+            VALUE "FileVersion", TB_VERSION_STR
             VALUE "ProductName", "任务栏电量"
-            VALUE "ProductVersion", "1.0.0"
+            VALUE "ProductVersion", TB_VERSION_STR
             VALUE "OriginalFilename", "TaskbarBattery.exe"
         END
     END

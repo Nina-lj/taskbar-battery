@@ -20,14 +20,17 @@ $src = @(
     "audio_mix","vendors","catalog","mice","audio_drv","more"
 ) | ForEach-Object { Join-Path $root "src\$_.cpp" }
 $res = Join-Path $stage "app.res.o"
-& (Join-Path (Split-Path $cxx) "windres.exe") -c 65001 -O coff (Join-Path $root "src\app.rc") -o $res
+& (Join-Path (Split-Path $cxx) "windres.exe") -I (Join-Path $root "src") -c 65001 -O coff (Join-Path $root "src\app.rc") -o $res
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $cxx -std=c++20 -O2 -municode -mwindows -DUNICODE -D_UNICODE "-I$(Join-Path $root 'src')" @src $res `
     -o (Join-Path $stage "TaskbarBattery.exe") `
     -static `
-    -lhid -lsetupapi -lgdi32 -lgdiplus -luser32 -lole32 -luuid -lcfgmgr32 -lshell32 -lws2_32 -lbthprops -ldwmapi -luxtheme
+    -lhid -lsetupapi -lgdi32 -lgdiplus -luser32 -lole32 -luuid -lcfgmgr32 -lshell32 -lws2_32 -lbthprops -ldwmapi -luxtheme -lwinhttp
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $iscc (Join-Path $PSScriptRoot "setup.iss")
+$version = "1.1.0"
+$versionFile = Get-Content (Join-Path $root "src\version.h") -Raw
+if ($versionFile -match 'TB_VERSION_STR\s+"([^"]+)"') { $version = $Matches[1] }
+& $iscc "/DMyAppVersion=$version" (Join-Path $PSScriptRoot "setup.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Get-ChildItem (Join-Path $root "dist\*.exe") | Select-Object FullName, Length

@@ -1,5 +1,9 @@
 #include "app.h"
 
+#include <winioctl.h>
+#include <batclass.h>
+#include <setupapi.h>
+
 namespace {
 
 struct Guard {
@@ -729,7 +733,8 @@ bool LauncherQuery(HANDLE handle, uint8_t command, int64_t deadline, std::vector
 
 void Launcher(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
     for (const auto& col : all) {
-        if (col.vid != 0x1915 || !OneOf(col.pid, 0x0723, 0x072D)) continue;
+        if (col.vid != 0x1915 || !OneOf(col.pid, 0x0723, 0x072D, 0x0727)) continue;
+        if (col.pid == 0x0727 && poll::Iface(col.path) != 3) continue;
         if (col.usagePage != 0xFF0A || col.usage != 1 || col.inputLength != 65 || col.outputLength != 65) continue;
         if (poll::Taken(claimed, col.vid, col.pid)) continue;
         HANDLE handle = poll::Open(col, true);
@@ -739,13 +744,33 @@ void Launcher(const std::vector<HidInfo>& all, std::vector<Device>& found, Claim
         if (!LauncherQuery(handle, 0x41, deadline, reply)) continue;
         if (reply.size() < 64 || reply[2] != 0x8C || reply[6] > 100 || reply[63] != NrfSum(reply.data(), (int)reply.size()))
             continue;
-        poll::Add(found, claimed, col.vid, col.pid, L"darmoshark-" + Hex4(col.pid), OrProduct(col.product, L"Darmoshark"),
+        bool owl = col.pid == 0x0727;
+        poll::Add(found, claimed, col.vid, col.pid, owl ? L"waizowl:0727" : L"darmoshark-" + Hex4(col.pid),
+            owl ? L"WAIZOWL OGM Wireless" : OrProduct(col.product, L"Darmoshark"),
             L"mouse", reply[6], false, col.pid == 0x072D ? L"USB" : L"2.4 GHz");
     }
 }
 
 void Xiberia(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
     for (const auto& col : all) {
+        if (col.vid == 0x36F9 && col.pid == 0xC001 && col.usagePage == 0xFF90 && col.usage == 1 &&
+            col.inputLength == 64 && col.outputLength == 64 && poll::Iface(col.path) == 0) {
+            if (col.product != L"XIBERIA K03S Wireless 7.1" || poll::Taken(claimed, col.vid, col.pid)) continue;
+            HANDLE handle = poll::Open(col, true);
+            if (!Opened(handle)) continue;
+            Guard guard(handle);
+            const uint8_t ask[] = {0x55, 0x65, 0x01};
+            std::vector<uint8_t> reply;
+            if (!Query(handle, ask, 3, 64, deadline, 1000,
+                    [](const std::vector<uint8_t>& body) {
+                        return body.size() >= 4 && body[0] == 0x55 && body[1] == 0x65 && body[2] <= 100 &&
+                            (body[3] == 2 || (body[3] == 0 && body[2] > 1));
+                    }, reply))
+                continue;
+            poll::Add(found, claimed, col.vid, col.pid, L"xiberia:k03s:c001", L"XIBERIA K03S Wireless 7.1",
+                L"headset", reply[2], reply[3] == 0, L"2.4 GHz");
+            continue;
+        }
         if (col.vid != 0x36F9 || !OneOf(col.pid, 0xF001, 0xF002, 0xF008, 0xF016) || col.usage != 1) continue;
         if (!OneOf(col.usagePage, 0xFF90, 0xFF82, 0xFF00) || col.inputLength < 64 || col.outputLength < 64) continue;
         if (poll::Taken(claimed, col.vid, col.pid)) continue;
@@ -978,6 +1003,139 @@ void Akko(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet&
     }
 }
 
+bool PulsarFeat(HANDLE handle, int featLen, uint8_t cat, uint8_t reg, uint8_t sub, std::vector<uint8_t>& reply) {
+    int len = featLen < 65 ? 65 : featLen;
+    std::vector<uint8_t> req(len);
+    req[2] = cat;
+    req[3] = reg;
+    req[4] = sub;
+    unsigned sum = 0;
+    for (int i = 1; i < 63; i++) sum += req[i];
+    req[63] = (uint8_t)(sum & 0xFF);
+    req[64] = (uint8_t)(sum >> 8);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (!poll::SetFeature(handle, req.data(), len)) return false;
+        for (int read = 0; read < 6; read++) {
+            Sleep(50);
+            if (!poll::GetFeature(handle, 0, len, reply) || (int)reply.size() < 8) return false;
+            if (reply[2] != cat || reply[3] != reg || reply[4] != sub) continue;
+            if (reply[1] == 0x01 || reply[1] == 0x05) return true;
+        }
+    }
+    return false;
+}
+
+void Pulsar(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    struct Row { uint16_t pid; bool cable; bool b4; const wchar_t* name; };
+    const Row rows[] = {
+        {0x3402, true, false, L"Pulsar X2 V3"},
+        {0x3406, true, false, L"Pulsar X2 V3 eS"},
+        {0x5402, false, false, nullptr},
+        {0x5403, false, false, nullptr},
+        {0x5404, false, false, L"Pulsar Feinmann FO1"},
+        {0x5405, false, true, nullptr},
+        {0x7401, true, true, nullptr},
+    };
+    for (auto& row : rows) {
+        if (!Live(deadline) || poll::Taken(claimed, 0x3710, row.pid)) continue;
+        if (row.b4) {
+            for (const auto& col : all) {
+                if (col.vid != 0x3710 || col.pid != row.pid || col.usagePage != 1 || col.usage != 0) continue;
+                if (col.inputLength != 65 || col.outputLength != 65) continue;
+                HANDLE handle = poll::Open(col, true);
+                if (!Opened(handle)) continue;
+                Guard guard(handle);
+                const uint8_t req[] = {0x00, 0xB4};
+                std::vector<uint8_t> reply;
+                if (!poll::Ask(handle, req, 2, 65, 1000, [](const std::vector<uint8_t>& body) {
+                        return body.size() >= 7 && body[0] == 0xB4 && body[1] <= 100 && body[5] == 0x40 && body[6] <= 1;
+                    }, reply))
+                    continue;
+                const wchar_t* name = row.pid == 0x7401 ? L"Pulsar ZYWOO The Chosen X" : L"Pulsar wireless mouse";
+                if (row.pid == 0x7401 && !col.product.empty()) name = col.product.c_str();
+                poll::Add(found, claimed, 0x3710, row.pid, L"pulsar:" + Hex4(row.pid), name, L"mouse", reply[1],
+                    reply[6] != 0, row.cable ? L"USB" : L"2.4 GHz");
+                break;
+            }
+            continue;
+        }
+        for (const auto& col : all) {
+            if (col.vid != 0x3710 || col.pid != row.pid || col.featureLength < 65) continue;
+            if (row.pid == 0x5404 && !(poll::Iface(col.path) == 3 && col.usagePage == 0xFFFF && col.usage == 1)) continue;
+            HANDLE handle = poll::Open(col, true);
+            if (!Opened(handle)) continue;
+            Guard guard(handle);
+            if (row.pid == 0x5402) poll::Claim(claimed, 0x3710, row.pid);
+            std::vector<uint8_t> reply;
+            if (!PulsarFeat(handle, col.featureLength, 0x08, 0x81, 0x01, reply) || reply[1] != 0x01) continue;
+            if (reply.size() < 8 || reply[7] < 1 || reply[7] > 100) continue;
+            bool charging = row.cable;
+            std::vector<uint8_t> charge;
+            if (!row.cable && PulsarFeat(handle, col.featureLength, 0x08, 0x83, 0x01, charge) && charge[1] == 0x01 &&
+                charge.size() > 7)
+                charging = charge[7] == 1;
+            const wchar_t* name = row.name;
+            if (!name) {
+                bool generic = col.product.empty() || col.product.find(L"Dongle") != std::wstring::npos ||
+                    col.product.find(L"Receiver") != std::wstring::npos;
+                name = generic ? L"Pulsar wireless mouse" : col.product.c_str();
+            }
+            poll::Add(found, claimed, 0x3710, row.pid, L"pulsar:" + Hex4(row.pid), name, L"mouse", reply[7], charging,
+                row.cable ? L"USB" : L"2.4 GHz");
+            break;
+        }
+    }
+}
+
+void Qcy(std::vector<Device>& found, ClaimSet& claimed) {
+    const GUID battery{0x72631e54, 0x78a4, 0x11d0, {0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a}};
+    HDEVINFO list = SetupDiGetClassDevsW(&battery, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (list == INVALID_HANDLE_VALUE) return;
+    SP_DEVICE_INTERFACE_DATA iface{sizeof(iface)};
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(list, nullptr, &battery, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(list, &iface, nullptr, 0, &need, nullptr);
+        if (need < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+        std::vector<uint8_t> buf(need);
+        auto* detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)buf.data();
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(list, &iface, detail, need, nullptr, nullptr)) continue;
+        std::wstring path = detail->DevicePath;
+        for (auto& ch : path) ch = (wchar_t)towlower(ch);
+        if (path.find(L"vid_3654&pid_4a55") == std::wstring::npos) continue;
+        if (poll::Taken(claimed, 0x3654, 0x4A55)) break;
+        HANDLE handle = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        DWORD got = 0, wait = 0;
+        ULONG tag = 0;
+        bool ok = DeviceIoControl(handle, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof(wait), &tag, sizeof(tag), &got, nullptr) && tag;
+        int percent = -1;
+        bool charging = false;
+        if (ok) {
+            BATTERY_QUERY_INFORMATION query{};
+            query.BatteryTag = tag;
+            query.InformationLevel = BatteryInformation;
+            BATTERY_INFORMATION info{};
+            BATTERY_WAIT_STATUS statusWait{};
+            statusWait.BatteryTag = tag;
+            BATTERY_STATUS status{};
+            ok = DeviceIoControl(handle, IOCTL_BATTERY_QUERY_INFORMATION, &query, sizeof(query), &info, sizeof(info), &got, nullptr) &&
+                DeviceIoControl(handle, IOCTL_BATTERY_QUERY_STATUS, &statusWait, sizeof(statusWait), &status, sizeof(status), &got, nullptr) &&
+                info.FullChargedCapacity > 0 && info.FullChargedCapacity != BATTERY_UNKNOWN_CAPACITY &&
+                status.Capacity != BATTERY_UNKNOWN_CAPACITY;
+            if (ok) {
+                unsigned long long p = ((unsigned long long)status.Capacity * 100 + info.FullChargedCapacity / 2) / info.FullChargedCapacity;
+                percent = (int)(p > 100 ? 100 : p);
+                charging = (status.PowerState & BATTERY_CHARGING) != 0;
+            }
+        }
+        CloseHandle(handle);
+        if (percent >= 0) poll::Add(found, claimed, 0x3654, 0x4A55, L"qcy:h3pro", L"QCY H3 Pro", L"headset", percent, charging, L"USB");
+    }
+    SetupDiDestroyDeviceInfoList(list);
+}
+
 }  // namespace
 
 void CatalogRun(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
@@ -991,6 +1149,7 @@ void CatalogRun(const std::vector<HidInfo>& all, std::vector<Device>& found, Cla
     };
     run("bitmouse", [&] { Bitmouse(all, found, claimed, deadline); });
     run("holtek", [&] { Holtek(all, found, claimed, deadline); });
+    run("pulsar", [&] { Pulsar(all, found, claimed, deadline); });
     run("kysona", [&] { Kysona(all, found, claimed, deadline); });
     run("sprime", [&] { Sprime(all, found, claimed, deadline); });
     run("sinowealth", [&] { Sinowealth(all, found, claimed, deadline); });
@@ -1010,4 +1169,5 @@ void CatalogRun(const std::vector<HidInfo>& all, std::vector<Device>& found, Cla
     run("zebronics", [&] { Zebronics(all, found, claimed); });
     run("zowie", [&] { Zowie(all, found, claimed, deadline); });
     run("akko", [&] { Akko(all, found, claimed, deadline); });
+    run("qcy", [&] { Qcy(found, claimed); });
 }

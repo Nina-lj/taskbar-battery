@@ -77,7 +77,23 @@ std::wstring KindOf(const std::wstring& name) {
     return L"bluetooth";
 }
 
+bool HexDigit(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'F') || (c >= L'a' && c <= L'f');
+}
+
 std::wstring KeyOf(const std::wstring& id) {
+    auto mark = id.rfind(L'_');
+    if (mark != std::wstring::npos && mark + 13 <= id.size()) {
+        std::wstring hex = id.substr(mark + 1, 12);
+        bool hexOk = true;
+        for (wchar_t c : hex)
+            if (!HexDigit(c)) hexOk = false;
+        wchar_t after = mark + 13 < id.size() ? id[mark + 13] : 0;
+        if (hexOk && (after == 0 || after == L'\\' || after == L'&')) {
+            for (auto& c : hex) c = towupper(c);
+            return L"bt-" + hex;
+        }
+    }
     auto at = id.find(L"DEV_");
     if (at != std::wstring::npos && at + 4 + 12 <= id.size()) {
         std::wstring hex = id.substr(at + 4, 12);

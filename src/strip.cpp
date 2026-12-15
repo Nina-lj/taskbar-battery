@@ -314,6 +314,14 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HotkeyHandle(wp);
         return 0;
     }
+    if (msg == kSnapshotMsg) {
+        AlertsOnSnapshot();
+        return 0;
+    }
+    if (msg == kUpdateMsg) {
+        UpdatePump();
+        return 0;
+    }
     if (msg == WM_TIMER) {
         Paint();
         return 0;

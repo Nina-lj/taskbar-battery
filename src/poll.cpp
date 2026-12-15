@@ -20,7 +20,7 @@ void Claim(ClaimSet& claimed, uint16_t vid, uint16_t pid) { claimed.insert(Claim
 
 void Add(std::vector<Device>& found, ClaimSet& claimed, uint16_t vid, uint16_t pid,
     const std::wstring& key, const std::wstring& name, const std::wstring& kind,
-    int percent, bool charging, const std::wstring& via, bool full) {
+    int percent, bool charging, const std::wstring& via, bool full, bool live) {
     if (percent < 0 || percent > 100 || name.empty()) return;
     for (auto& other : found)
         if (other.key == key) { claimed.insert(ClaimId(vid, pid)); return; }
@@ -31,7 +31,7 @@ void Add(std::vector<Device>& found, ClaimSet& claimed, uint16_t vid, uint16_t p
     device.percent = percent;
     device.charging = charging;
     device.full = full;
-    device.live = true;
+    device.live = live;
     device.via = via;
     found.push_back(std::move(device));
     claimed.insert(ClaimId(vid, pid));

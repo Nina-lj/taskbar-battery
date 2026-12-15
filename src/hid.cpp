@@ -161,7 +161,9 @@ HANDLE Open(const std::wstring& path, bool overlapped) {
     DWORD flags = overlapped ? kOverlapped : 0;
     HANDLE handle = CreateFileW(path.c_str(), kRead | kWrite, kShareR | kShareW, nullptr, kOpen, flags, nullptr);
     if (handle != INVALID_HANDLE_VALUE) return handle;
-    return CreateFileW(path.c_str(), kRead, kShareR | kShareW, nullptr, kOpen, flags, nullptr);
+    handle = CreateFileW(path.c_str(), kRead, kShareR | kShareW, nullptr, kOpen, flags, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) return handle;
+    return CreateFileW(path.c_str(), 0, kShareR | kShareW, nullptr, kOpen, flags, nullptr);
 }
 
 void Close(HANDLE handle) {

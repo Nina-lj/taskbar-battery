@@ -184,13 +184,22 @@ inline void Battery(Graphics& g, const RectF& box, int percent, const Color& out
     FillRound(g, fill, level, level.Height * 0.2f);
 }
 
+inline wchar_t GlyphOf(const std::wstring& kind) {
+    if (kind == L"mouse") return kMouse;
+    if (kind == L"keyboard") return kKeyboard;
+    if (kind == L"headset") return kHeadset;
+    if (kind == L"gamepad" || kind == L"controller" || kind == L"dualsense" || kind == L"xbox") return kGamepad;
+    if (kind == L"bluetooth") return kBluetooth;
+    if (kind == L"device") return kDevice;
+    return 0;
+}
+
 inline wchar_t Glyph(const Device& d) {
-    if (d.kind == L"mouse") return kMouse;
-    if (d.kind == L"keyboard") return kKeyboard;
-    if (d.kind == L"headset") return kHeadset;
-    if (d.kind == L"gamepad" || d.kind == L"controller" || d.kind == L"dualsense" || d.kind == L"xbox") return kGamepad;
-    if (d.kind == L"bluetooth") return kBluetooth;
-    return kDevice;
+    std::wstring over = IconOf(d.key);
+    wchar_t picked = over.empty() ? 0 : GlyphOf(over);
+    if (picked) return picked;
+    picked = GlyphOf(d.kind);
+    return picked ? picked : kDevice;
 }
 
 inline Color GlyphColor(const Device& d, const Palette& pal) {
@@ -199,7 +208,7 @@ inline Color GlyphColor(const Device& d, const Palette& pal) {
     return pal.text;
 }
 
-inline bool Low(const Device& d) { return d.percent >= 0 && d.percent <= 20 && !d.charging; }
+inline bool Low(const Device& d) { return d.percent >= 0 && d.percent <= AlertFor(d.key) && !d.charging; }
 
 inline Color LevelColor(const Palette& pal, const Device& d) {
     if (d.charging) return d.full ? pal.success : pal.accent;

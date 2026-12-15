@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #endif
 
 [Setup]
@@ -37,8 +37,8 @@ Source: "..\dist\stage\TaskbarBattery.exe"; DestDir: "{app}"; Flags: ignoreversi
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Icons]
-Name: "{autoprograms}\任务栏电量"; Filename: "{app}\TaskbarBattery.exe"
-Name: "{autodesktop}\任务栏电量"; Filename: "{app}\TaskbarBattery.exe"; Tasks: desktopicon
+Name: "{autoprograms}\任务栏电量"; Filename: "{app}\TaskbarBattery.exe"; AppUserModelID: "TaskbarBattery"
+Name: "{autodesktop}\任务栏电量"; Filename: "{app}\TaskbarBattery.exe"; Tasks: desktopicon; AppUserModelID: "TaskbarBattery"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TaskbarBattery"; ValueData: """{app}\TaskbarBattery.exe"""; Flags: uninsdeletevalue

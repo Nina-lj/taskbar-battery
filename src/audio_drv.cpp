@@ -11,6 +11,7 @@
 #include <endpointvolume.h>
 #include <tlhelp32.h>
 #include <roapi.h>
+#include <cwctype>
 
 struct IAudioMeterInformation : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float* peak) = 0;
@@ -5351,9 +5352,297 @@ void JblSpeaker(std::vector<Device>& found, int64_t deadline) {
         if (!HasKey(found, device.key)) found.push_back(device);
 }
 
+std::wstring TrimName(std::wstring name) {
+    while (!name.empty() && iswspace(name.front())) name.erase(name.begin());
+    while (!name.empty() && iswspace(name.back())) name.pop_back();
+    return name;
+}
+
+bool SameName(const std::wstring& got, const wchar_t* want) {
+    return TrimName(got) == want;
+}
+
+void AulaListen(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    if (poll::Taken(claimed, 0x38A6, 0x0030)) return;
+    for (auto& col : Match(all, 0x38A6, 0x0030, [](const HidInfo& c) {
+            return poll::Iface(c.path) == 3 && c.usagePage == 0xFFAB && c.usage == 0 && c.inputLength >= 64;
+        })) {
+        if (!Live(deadline)) return;
+        HANDLE handle = poll::Open(col, true);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        bool hit = false;
+        int64_t end = NowMs() + Budget(deadline, 800);
+        while (NowMs() < end) {
+            std::vector<uint8_t> body;
+            int left = (int)(end - NowMs());
+            if (left <= 0 || !poll::ReadBody(handle, left < 200 ? left : 200, body)) break;
+            if (body.size() < 9 || body[0] != 0xAB || body[1] != 0x47 || body[2] != 0x4D || body[3] != 0x86 || body[6] > 100)
+                continue;
+            std::wstring name = TrimName(col.product);
+            if (name.empty()) name = L"AULA G9";
+            bool full = body[8] == 3;
+            bool charging = body[8] == 1;
+            Put(found, claimed, 0x38A6, 0x0030, L"aula-hs:0030", name, L"headset", body[6], charging, L"2.4 GHz", full);
+            hit = true;
+            break;
+        }
+        poll::Close(handle);
+        if (hit) return;
+    }
+}
+
+void AulaQuery(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    struct Row { uint16_t vid, pid; const wchar_t* product; bool iface0; const wchar_t* fallback; };
+    const Row rows[] = {
+        {0x38A6, 0x0001, L"AULA-A7Pro", true, L"AULA A7 Pro"},
+        {0x38A6, 0x001A, nullptr, true, L"AULA G7 Pro"},
+        {0x38A6, 0x0025, nullptr, true, L"AULA G7"},
+        {0x38A6, 0x0027, nullptr, true, L"AULA G7 Max"},
+        {0x38A6, 0x0029, nullptr, true, L"AULA G7L"},
+        {0x4C4A, 0x4155, L"AULA-G7Pro", false, L"AULA G7 Pro"},
+    };
+    for (auto& row : rows) {
+        if (!Live(deadline) || poll::Taken(claimed, row.vid, row.pid)) continue;
+        for (auto& col : Match(all, row.vid, row.pid, [&](const HidInfo& c) {
+                if (c.usagePage != 0xFF90 || c.usage != 1 || c.inputLength < 64 || c.outputLength < 64) return false;
+                if (row.iface0 && poll::Iface(c.path) != 0) return false;
+                if (row.product && !SameName(c.product, row.product)) return false;
+                return true;
+            })) {
+            HANDLE handle = poll::Open(col, true);
+            if (handle == INVALID_HANDLE_VALUE) continue;
+            uint8_t req[64]{};
+            req[0] = 0x55;
+            req[1] = 0x65;
+            req[2] = 0x01;
+            bool wrote = poll::Write(handle, req, 64, col.outputLength > 64 ? col.outputLength : 64);
+            std::vector<uint8_t> body;
+            bool hit = false;
+            if (wrote) {
+                int64_t end = NowMs() + Budget(deadline, 750);
+                while (NowMs() < end) {
+                    int left = (int)(end - NowMs());
+                    if (left <= 0 || !poll::ReadBody(handle, left < 200 ? left : 200, body)) break;
+                    if (body.size() < 4 || body[0] != 0x55 || body[1] != 0x65 || body[2] > 100) continue;
+                    if (body[3] != 0x00 && body[3] != 0x02) continue;
+                    hit = true;
+                    break;
+                }
+            }
+            poll::Close(handle);
+            if (!hit) continue;
+            bool external = body[3] == 0x00;
+            bool charging = external && body[2] < 100;
+            bool full = external && body[2] == 100;
+            std::wstring name = TrimName(col.product);
+            if (name.empty()) name = row.fallback;
+            wchar_t key[24];
+            swprintf(key, 24, L"aula-hs:%04X", row.pid);
+            Put(found, claimed, row.vid, row.pid, key, name, L"headset", body[2], charging, L"2.4 GHz", full);
+            break;
+        }
+    }
+}
+
+std::wstring BleKind(const std::wstring& name) {
+    std::wstring low = name;
+    for (auto& c : low) c = towlower(c);
+    if (low.find(L"head") != std::wstring::npos || low.find(L"ear") != std::wstring::npos || low.find(L"bud") != std::wstring::npos || low.find(L"耳机") != std::wstring::npos)
+        return L"headset";
+    if (low.find(L"key") != std::wstring::npos || low.find(L"键盘") != std::wstring::npos) return L"keyboard";
+    if (low.find(L"mouse") != std::wstring::npos || low.find(L"鼠标") != std::wstring::npos) return L"mouse";
+    if (low.find(L"pad") != std::wstring::npos || low.find(L"手柄") != std::wstring::npos) return L"gamepad";
+    return L"bluetooth";
+}
+
+std::vector<Device> BleScan(int64_t deadline) {
+    std::vector<Device> found;
+    ULONG length = 0;
+    if (CM_Get_Device_ID_List_SizeW(&length, L"BTHLE", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || length <= 1) return found;
+    std::vector<wchar_t> buf(length);
+    if (CM_Get_Device_ID_ListW(L"BTHLE", buf.data(), length, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) return found;
+    const wchar_t prefix[] = L"BTHLE\\DEV_";
+    const size_t plen = sizeof(prefix) / sizeof(wchar_t) - 1;
+    for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
+        if (!Live(deadline)) break;
+        std::wstring id = p;
+        if (id.size() < plen + 12) continue;
+        bool head = true;
+        for (size_t i = 0; i < plen; i++)
+            if (towlower(id[i]) != towlower(prefix[i])) head = false;
+        if (!head) continue;
+        std::wstring hex = id.substr(plen, 12);
+        bool hexOk = true;
+        for (wchar_t c : hex)
+            if (!iswxdigit(c)) hexOk = false;
+        if (!hexOk) continue;
+        wchar_t* end = nullptr;
+        uint64_t addr = wcstoull(hex.c_str(), &end, 16);
+        if (!end || *end || !addr) continue;
+        DEVINST node = 0;
+        if (Locate(id, node) != CR_SUCCESS || !PropFlag(node, kConnected)) continue;
+        std::wstring name = PropText(node, kFriendly);
+        if (name.empty()) name = PropText(node, kDesc);
+        if (name.empty()) continue;
+        HANDLE handle = OpenLe(addr);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        BTH_LE_GATT_CHARACTERISTIC ch{};
+        int level = -1;
+        if (FindChar(handle, UuidShort(0x180F), UuidShort(0x2A19), ch)) level = LeRead(handle, ch);
+        CloseHandle(handle);
+        if (level < 1 || level > 100) continue;
+        for (auto& c : hex) c = towupper(c);
+        Device device;
+        device.key = L"bt-" + hex;
+        device.name = name;
+        device.kind = BleKind(name);
+        device.percent = level;
+        device.live = true;
+        device.via = L"蓝牙";
+        found.push_back(device);
+    }
+    return found;
+}
+
+uint16_t HuaweiCrc(const uint8_t* p, int n) {
+    uint16_t crc = 0;
+    for (int i = 0; i < n; i++) {
+        crc ^= (uint16_t)p[i] << 8;
+        for (int bit = 0; bit < 8; bit++) crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    return crc;
+}
+
+bool HuaweiFrame(const std::vector<uint8_t>& data, int& left, int& right, int& box, bool& charging) {
+    left = right = box = -1;
+    charging = false;
+    for (int i = 0; i + 8 <= (int)data.size(); i++) {
+        if (data[i] != 0x5A) continue;
+        int size = ((data[i + 1] << 8) | data[i + 2]) + 5;
+        if (size < 8 || size > 4096 || i + size > (int)data.size()) continue;
+        const uint8_t* p = data.data() + i;
+        if (p[3] != 0 || p[4] != 1 || (p[5] != 8 && p[5] != 0x27)) continue;
+        if (HuaweiCrc(p, size - 2) != ((p[size - 2] << 8) | p[size - 1])) continue;
+        int lv[3] = {-1, -1, -1};
+        bool ch[3] = {};
+        bool split = false;
+        for (int k = 6; k + 2 <= size - 2;) {
+            int type = p[k++], len = p[k++];
+            if (len > size - 2 - k) break;
+            if (type == 2 && len == 3) {
+                split = true;
+                for (int j = 0; j < 3; j++) lv[j] = p[k + j] >= 1 && p[k + j] <= 100 ? p[k + j] : -1;
+            }
+            if (type == 3 && len == 3)
+                for (int j = 0; j < 3; j++) ch[j] = p[k + j] == 1;
+            k += len;
+        }
+        if (!split || (lv[0] < 0 && lv[1] < 0 && lv[2] < 0)) continue;
+        left = lv[0];
+        right = lv[1];
+        box = lv[2];
+        charging = ch[0] || ch[1] || ch[2];
+        return true;
+    }
+    return false;
+}
+
+Gate<Device> gHuawei;
+
+void HuaweiFreeBuds(std::vector<Device>& found, int64_t deadline) {
+    auto list = ConnectedDevs([](const std::wstring& name) {
+        auto n = Lower(name);
+        return n == L"huawei freebuds 6" || n == L"freebuds 6" || n.find(L"freebuds 6") != std::wstring::npos;
+    });
+    std::vector<uint64_t> live;
+    for (auto& d : list) live.push_back(d.addr);
+    gHuawei.Keep(live);
+    for (auto& bud : list) {
+        if (!Live(deadline)) return;
+        int64_t now = NowMs();
+        if (!gHuawei.May(bud.addr, now)) {
+            if (auto* last = gHuawei.Last(bud.addr)) Show(found, last->key, last->name, last->kind, last->percent, last->charging, last->via);
+            continue;
+        }
+        Rf rf;
+        if (!RfConnect(bud.addr, kSpp, 3000, rf)) { gHuawei.Fail(bud.addr, now); continue; }
+        uint8_t query[14] = {0x5A, 0, 9, 0, 1, 8, 1, 0, 2, 0, 3, 0, 0, 0};
+        uint16_t crc = HuaweiCrc(query, 12);
+        query[12] = (uint8_t)(crc >> 8);
+        query[13] = (uint8_t)crc;
+        if (!RfSend(rf, query, 14)) { gHuawei.Fail(bud.addr, now); continue; }
+        std::vector<uint8_t> buf;
+        uint8_t chunk[512];
+        int64_t end = (std::min)(deadline, NowMs() + 2000);
+        bool got = false;
+        int left = -1, right = -1, box = -1;
+        bool charging = false;
+        while (NowMs() < end && buf.size() < 4096) {
+            int wait = (int)(end - NowMs());
+            if (wait <= 0 || !RfPoll(rf, wait, false)) break;
+            int n = RfRecv(rf, chunk, 512);
+            if (n <= 0) break;
+            buf.insert(buf.end(), chunk, chunk + n);
+            if (HuaweiFrame(buf, left, right, box, charging)) { got = true; break; }
+        }
+        if (!got) { gHuawei.Fail(bud.addr, now); continue; }
+        int percent = left >= 0 && right >= 0 ? (std::min)(left, right) : left >= 0 ? left : right;
+        if (percent < 0) { gHuawei.Fail(bud.addr, now); continue; }
+        Device device;
+        device.key = L"huawei:" + bud.hex;
+        device.name = bud.name;
+        device.kind = L"headset";
+        device.percent = percent;
+        device.charging = charging;
+        device.live = true;
+        device.via = L"L " + Side(left) + L", R " + Side(right);
+        if (box >= 0) device.via += L", case " + std::to_wstring(box) + L"%";
+        gHuawei.Ok(bud.addr, now, device);
+        Show(found, device.key, device.name, device.kind, device.percent, device.charging, device.via);
+    }
+}
+
+bool FractalState(HANDLE handle, int outLen, uint8_t type, std::vector<uint8_t>& reply, int64_t deadline) {
+    uint8_t req[3] = {0x02, type, 0x21};
+    if (!poll::Write(handle, req, 3, outLen > 3 ? outLen : 3)) return false;
+    int64_t end = NowMs() + Budget(deadline, 1000);
+    while (NowMs() < end) {
+        int left = (int)(end - NowMs());
+        if (left <= 0 || !poll::ReadBody(handle, left < 250 ? left : 250, reply)) return false;
+        if (reply.size() >= 24 && reply[0] == 0x02 && reply[1] == type && reply[2] == 0x21) return true;
+    }
+    return false;
+}
+
+void Fractal(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    for (uint16_t pid : { (uint16_t)0x0001, (uint16_t)0x2001 }) {
+        if (!Live(deadline) || poll::Taken(claimed, 0x36BC, pid)) continue;
+        bool cable = pid == 0x2001;
+        for (auto& col : Match(all, 0x36BC, pid, [](const HidInfo& c) {
+                return c.usagePage == 0xFF00 && c.usage == 1 && c.outputLength >= 4 && c.inputLength >= 24;
+            })) {
+            HANDLE handle = poll::Open(col, true);
+            if (handle == INVALID_HANDLE_VALUE) continue;
+            std::vector<uint8_t> reply;
+            bool ok = true;
+            if (!cable) {
+                ok = FractalState(handle, col.outputLength, 0x11, reply, deadline) && reply.size() > 4 && reply[4] == 1;
+            }
+            if (ok && FractalState(handle, col.outputLength, 0xF1, reply, deadline) && reply.size() > 23 && reply[15] <= 100) {
+                Put(found, claimed, 0x36BC, pid, L"fractal:scape", L"Fractal Scape", L"headset", reply[15], reply[23] == 1,
+                    cable ? L"USB" : L"2.4 GHz");
+            }
+            poll::Close(handle);
+            break;
+        }
+    }
+}
+
 }  // namespace
 
 void AudioPoll(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    Each("fractal", [&] { Fractal(all, found, claimed, deadline); });
+    Each("aula-hs", [&] { AulaListen(all, found, claimed, deadline); AulaQuery(all, found, claimed, deadline); });
     Each("rog", [&] { Rog(all, found, claimed, deadline); });
     Each("jabra", [&] { Jabra(all, found, claimed, deadline); });
     Each("razer-hs", [&] { RazerHeadsets(all, found, claimed, deadline); });
@@ -5374,6 +5663,7 @@ void AudioPoll(const std::vector<HidInfo>& all, std::vector<Device>& found, Clai
     Each("pulse3d", [&] { Pulse3d(all, found, claimed, deadline); });
     Each("sony-mdr", [&] { SonyHeadphones(found, deadline); });
     Each("nothing", [&] { NothingEar(found, deadline); });
+    Each("huawei", [&] { HuaweiFreeBuds(found, deadline); });
     Each("soundcore", [&] { Soundcore(found, deadline); });
     Each("marshall", [&] { Marshall(found, deadline); });
     Each("moondrop", [&] { Moondrop(all, found, claimed, deadline); });
@@ -5392,4 +5682,11 @@ void AudioPoll(const std::vector<HidInfo>& all, std::vector<Device>& found, Clai
     Each("ml903", [&] { Ml903(all, found, claimed, deadline); });
     Each("jbl-speaker", [&] { JblSpeaker(found, deadline); });
     Each("moto", [&] { MotoBuds(found, deadline); });
+}
+
+std::vector<Device> ReadBleBattery(int64_t deadline) {
+    if (deadline < NowMs() + 1500) deadline = NowMs() + 2500;
+    try { return BleScan(deadline); }
+    catch (...) { LogLine(L"ble scan failed"); }
+    return {};
 }

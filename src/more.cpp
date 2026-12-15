@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2bth.h>
 #include <cfgmgr32.h>
+#include <mmdeviceapi.h>
 #include <roapi.h>
 
 #include <algorithm>
@@ -449,6 +450,7 @@ struct AirSample {
     int left = -1, right = -1, box = -1;
     bool leftChg = false, rightChg = false, boxChg = false, single = false;
     int64_t tick = 0;
+    uint64_t addr = 0;
 };
 
 struct FastSample {
@@ -540,6 +542,7 @@ void OnAir(void* args, void*) {
             AirSample sample;
             if (!ParseAir(section.data, model, sample)) continue;
             sample.tick = NowMs();
+            sample.addr = ad.address;
             std::lock_guard lock(gAirMu);
             gAir[model] = sample;
         } else if (section.type == 0x16) {
@@ -551,6 +554,83 @@ void OnAir(void* args, void*) {
             gFast[ad.address] = fast;
         }
     }
+}
+
+bool AddrConnected(uint64_t addr) {
+    if (!addr) return false;
+    const wchar_t* enums[] = {L"BTHENUM", L"BTHLE"};
+    for (auto* enumerator : enums) {
+        ULONG length = 0;
+        if (CM_Get_Device_ID_List_SizeW(&length, enumerator, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || length <= 1) continue;
+        std::vector<wchar_t> buf(length);
+        if (CM_Get_Device_ID_ListW(enumerator, buf.data(), length, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) continue;
+        for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
+            std::wstring id = p;
+            auto at = id.find(L"DEV_");
+            if (at == std::wstring::npos || at + 4 + 12 > id.size()) continue;
+            std::wstring hex = id.substr(at + 4, 12);
+            bool hexOk = true;
+            for (wchar_t c : hex)
+                if (!iswxdigit(c)) hexOk = false;
+            if (!hexOk) continue;
+            wchar_t* end = nullptr;
+            uint64_t found = wcstoull(hex.c_str(), &end, 16);
+            if (!end || *end || found != addr) continue;
+            DEVINST node = 0;
+            if (CM_Locate_DevNodeW(&node, id.data(), 0) != CR_SUCCESS) continue;
+            if (PropFlag(node, kConnected)) return true;
+        }
+    }
+    return false;
+}
+
+bool AppleName(const std::wstring& name) {
+    std::wstring low = name;
+    for (auto& c : low) c = towlower(c);
+    return low.find(L"airpod") != std::wstring::npos || low.find(L"beats") != std::wstring::npos;
+}
+
+std::wstring AppleLabel(std::wstring name) {
+    auto open = name.find(L'(');
+    auto close = name.rfind(L')');
+    if (open != std::wstring::npos && close != std::wstring::npos && close > open + 1)
+        name = name.substr(open + 1, close - open - 1);
+    return name;
+}
+
+bool AppleAudioConnected(std::wstring& nameOut) {
+    nameOut.clear();
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator)
+        return false;
+    IMMDeviceCollection* devices = nullptr;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices)) || !devices) {
+        enumerator->Release();
+        return false;
+    }
+    UINT count = 0;
+    devices->GetCount(&count);
+    const PROPERTYKEY friendly{ {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14 };
+    bool hit = false;
+    for (UINT i = 0; i < count && !hit; i++) {
+        IMMDevice* device = nullptr;
+        if (FAILED(devices->Item(i, &device)) || !device) continue;
+        IPropertyStore* store = nullptr;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) && store) {
+            PROPVARIANT value;
+            PropVariantInit(&value);
+            if (SUCCEEDED(store->GetValue(friendly, &value)) && value.vt == VT_LPWSTR && value.pwszVal && AppleName(value.pwszVal)) {
+                nameOut = AppleLabel(value.pwszVal);
+                hit = true;
+            }
+            PropVariantClear(&value);
+            store->Release();
+        }
+        device->Release();
+    }
+    devices->Release();
+    enumerator->Release();
+    return hit;
 }
 
 void AirEnsure() {
@@ -586,6 +666,8 @@ void AirCollect(std::vector<Device>& found) {
         }
         buds.assign(gFast.begin(), gFast.end());
     }
+    std::wstring appleName;
+    bool appleOn = AppleAudioConnected(appleName);
     for (auto& [model, sample] : rows) {
         int percent;
         bool charging;
@@ -609,9 +691,11 @@ void AirCollect(std::vector<Device>& found) {
                 (sample.rightChg ? L"⚡" : L"") + L", case " + Pct(sample.box) + (sample.boxChg ? L"⚡" : L"");
         }
         if (percent < 0 || percent > 100) continue;
+        if (!AddrConnected(sample.addr) && !appleOn) continue;
         Device d;
         d.key = L"airpods-" + Hex4(model);
         d.name = sample.single && model == 0x201A ? L"Beats Pill" : L"AirPods";
+        if (!appleName.empty() && d.name == L"AirPods") d.name = appleName;
         d.kind = model == 0x201A ? L"bluetooth" : L"headset";
         d.percent = percent;
         d.charging = charging;
@@ -623,7 +707,7 @@ void AirCollect(std::vector<Device>& found) {
     for (auto& [addr, bud] : buds) {
         int percent = bud.left >= 0 && bud.right >= 0 ? (bud.left < bud.right ? bud.left : bud.right)
             : bud.left >= 0 ? bud.left : bud.right >= 0 ? bud.right : bud.box;
-        if (percent < 0 || percent > 100) continue;
+        if (percent < 0 || percent > 100 || !AddrConnected(addr)) continue;
         bool charging = percent == bud.left ? bud.leftChg : percent == bud.right ? bud.rightChg : bud.boxChg;
         Device d;
         d.key = L"fastpair-" + Hex12(addr);

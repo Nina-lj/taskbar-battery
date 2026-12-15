@@ -103,6 +103,8 @@ std::vector<Device> CollectDevices() {
     catch (...) { LogLine(L"more failed"); }
     take(more);
     take(ReadXbox());
+    try { take(ReadBleBattery(deadline)); }
+    catch (...) { LogLine(L"ble failed"); }
     take(ReadBluetoothDevices());
     return merged;
 }

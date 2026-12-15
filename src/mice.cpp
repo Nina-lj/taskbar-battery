@@ -1852,7 +1852,13 @@ void Dareu(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet
                         if (i > 0) Sleep(10);
                         if (!poll::GetFeature(dev.h, 0, 65, r) || r.size() < 16 || r[15] == 0) continue;
                         if (r[5] > 100) break;
-                        Hit(found, claimed, 0x260D, 0x0022, L"dareu:260D:0022", L"DAREU A84", L"keyboard", r[5], false, L"USB");
+                        std::wstring name = cols[0]->product;
+                        if (name.empty() || ContainsI(name, L"broadcom")) name = L"A84 Keyboard";
+                        std::wstring via = L"USB";
+                        if (cols[0]->bluetooth) via = L"蓝牙";
+                        else if (ContainsI(cols[0]->product, L"receiver") || ContainsI(cols[0]->product, L"dongle") || ContainsI(cols[0]->product, L"2.4"))
+                            via = L"2.4 GHz";
+                        Hit(found, claimed, 0x260D, 0x0022, L"dareu:260D:0022", name, L"keyboard", r[5], false, via);
                         break;
                     }
                 }
@@ -3647,36 +3653,46 @@ struct ModelEar { HANDLE h = INVALID_HANDLE_VALUE; int pct = -1; int64_t at = 0;
 Table<ModelEar> g_model;
 
 void ModelI2(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed) {
-    if (poll::Taken(claimed, 0x093A, 0x821D)) return;
+    struct Row { uint16_t pid; const wchar_t* key; const wchar_t* name; };
+    const Row rows[] = {
+        {0x821D, L"glorious:model-i-2", L"Glorious Model I 2 Wireless"},
+        {0x822D, L"glorious:822d", L"Glorious Model O 2 Wireless"},
+        {0x822A, L"glorious:822a", L"Glorious Model O 2 Wireless"},
+        {0x824D, L"glorious:824d", L"Glorious Model D 2 Wireless"},
+        {0x826D, L"glorious:826d", L"Glorious Model O 2 Mini Wireless"},
+    };
     std::vector<std::wstring> present;
     bool cable = AnyPid(all, 0x093A, 0x821A);
-    for (auto* col : Cols(all, 0x093A, 0x821D, [](const HidInfo& c) {
-        return poll::Iface(c.path) == 1 && c.usagePage == 0xFF00 && c.usage == 0xFF00 && c.inputLength == 8;
-    })) {
-        present.push_back(col->path);
-        bool fresh = true;
-        ModelEar ear;
-        if (ModelEar* cur = g_model.find(col->path)) if (!Bad(cur->h)) { fresh = false; ear = *cur; }
-        if (fresh) {
-            HANDLE h = OpenCol(*col, true);
-            if (Bad(h)) continue;
-            ear = {h, -1, 0};
+    for (auto& row : rows) {
+        if (poll::Taken(claimed, 0x093A, row.pid)) continue;
+        for (auto* col : Cols(all, 0x093A, row.pid, [](const HidInfo& c) {
+            return poll::Iface(c.path) == 1 && c.usagePage == 0xFF00 && c.usage == 0xFF00 && c.inputLength == 8;
+        })) {
+            present.push_back(col->path);
+            bool fresh = true;
+            ModelEar ear;
+            if (ModelEar* cur = g_model.find(col->path)) if (!Bad(cur->h)) { fresh = false; ear = *cur; }
+            if (fresh) {
+                HANDLE h = OpenCol(*col, true);
+                if (Bad(h)) continue;
+                ear = {h, -1, 0};
+            }
+            int64_t until = NowMs() + (fresh ? 5000 : 40);
+            while (NowMs() < until) {
+                int left = (int)(until - NowMs());
+                int cap = left < 1 ? 1 : left;
+                int wait = fresh ? 200 : 30;
+                if (cap > wait) cap = wait;
+                std::vector<uint8_t> r;
+                if (left <= 0 || !ReadRep(ear.h, cap, 8, r)) break;
+                if (r.size() >= 3 && r[0] == 0x06 && r[1] == 0xFB && r[2] <= 100) ear = {ear.h, r[2], NowMs()};
+            }
+            g_model.set(col->path, ear);
+            if (ear.pct < 0) continue;
+            if (!cable && NowMs() - ear.at > 90000) continue;
+            Hit(found, claimed, 0x093A, row.pid, row.key, row.name, L"mouse", ear.pct, cable, L"2.4 GHz");
+            break;
         }
-        int64_t until = NowMs() + (fresh ? 5000 : 40);
-        while (NowMs() < until) {
-            int left = (int)(until - NowMs());
-            int cap = left < 1 ? 1 : left;
-            int wait = fresh ? 200 : 30;
-            if (cap > wait) cap = wait;
-            std::vector<uint8_t> r;
-            if (left <= 0 || !ReadRep(ear.h, cap, 8, r)) break;
-            if (r.size() >= 3 && r[0] == 0x06 && r[1] == 0xFB && r[2] <= 100) ear = {ear.h, r[2], NowMs()};
-        }
-        g_model.set(col->path, ear);
-        if (ear.pct < 0) continue;
-        if (!cable && NowMs() - ear.at > 90000) continue;
-        Hit(found, claimed, 0x093A, 0x821D, L"glorious:model-i-2", L"Glorious Model I 2 Wireless", L"mouse", ear.pct, cable, L"2.4 GHz");
-        break;
     }
     for (auto key : g_model.keys()) {
         if (HasI(present, key)) continue;
@@ -3718,7 +3734,162 @@ void Hub5565(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimS
     }
 }
 
+void Chimera(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed) {
+    if (!Live() || poll::Taken(claimed, 0x3554, 0xF512)) return;
+    for (auto* col : Cols(all, 0x3554, 0xF512, [](const HidInfo& c) {
+            return c.usagePage == 0xFF02 && c.usage == 2 && c.inputLength >= 17 && c.outputLength >= 17;
+        })) {
+        Hid dev(OpenCol(*col, true));
+        if (dev.bad()) continue;
+        auto query = [&](uint8_t cmd, std::vector<uint8_t>& reply) {
+            std::vector<uint8_t> req(17);
+            req[0] = 0x08;
+            req[1] = cmd;
+            int sum = 0;
+            for (int i = 0; i < 16; i++) sum += req[i];
+            req[16] = (uint8_t)(0x55 - sum);
+            return Ask(dev.h, req, col->outputLength, 800, [&](const std::vector<uint8_t>& body) {
+                return body.size() >= 17 && body[0] == 0x08 && body[1] == cmd && Sum55(body, 17);
+            }, reply);
+        };
+        std::vector<uint8_t> reply;
+        if (!query(0x03, reply) || reply.size() < 7 || reply[5] == 0) continue;
+        if (!query(0x04, reply) || reply.size() < 8 || reply[5] != 0x02 || reply[6] < 1 || reply[6] > 100) continue;
+        Hit(found, claimed, 0x3554, 0xF512, L"chimera:3554:F512", L"Chimera V2", L"mouse", reply[6], reply[7] != 0, L"2.4 GHz");
+        return;
+    }
+}
+
+const wchar_t* BloodyName(uint8_t model, uint16_t wired) {
+    struct Row { uint8_t id; uint16_t wired; const wchar_t* name; };
+    static const Row rows[] = {
+        {0x01, 0x3065, L"Bloody R72 Ultra"}, {0x02, 0x3066, L"Bloody R72 Pro"},
+        {0x03, 0x3067, L"Bloody R73 Ultra"}, {0x04, 0x3068, L"Bloody R73 Pro"},
+        {0x0B, 0x3046, L"Bloody R72 Ultra Duo"}, {0x0C, 0x3047, L"Bloody R72 Pro Duo"},
+        {0x0F, 0x3050, L"Bloody R73 Ultra Duo"}, {0x10, 0x3051, L"Bloody R73 Pro Duo"},
+        {0x15, 0x3078, L"Bloody R72 Ultra Duo3"}, {0x16, 0x3079, L"Bloody R72 Pro Duo3"},
+        {0x17, 0x3080, L"Bloody R73 Ultra Duo3"}, {0x18, 0x3081, L"Bloody R73 Pro Duo3"},
+        {0x19, 0x3117, L"Bloody R76 Ultra Duo3"}, {0x1A, 0x3118, L"Bloody R76 Pro Duo3"},
+        {0x1C, 0x3154, L"Bloody R72A2 Ultra"}, {0x32, 0x3082, L"Bloody R72 Ultra3"},
+        {0x33, 0x3083, L"Bloody R72 Pro3"}, {0x34, 0x3084, L"Bloody R73 Ultra3"},
+        {0x35, 0x3085, L"Bloody R73 Pro3"}, {0x36, 0x3115, L"Bloody R76 Ultra3"},
+        {0x37, 0x3116, L"Bloody R76 Pro3"}, {0x38, 0x3139, L"Bloody R77 Ultra3"},
+        {0x40, 0x2149, L"Bloody R73-61F Ultra"}, {0x41, 0x2150, L"Bloody R73-61F Pro"},
+        {0x42, 0x1149, L"Bloody R72 Ultra+60E"}, {0x43, 0x1150, L"Bloody R72 Pro+60E"},
+        {0x44, 0x3165, L"Bloody R72 Ultra3"}, {0x45, 0x3172, L"Bloody R72 Ultra Duo"},
+    };
+    for (auto& row : rows)
+        if ((model && row.id == model) || (wired && row.wired == wired)) return row.name;
+    return L"Bloody Wireless Mouse";
+}
+
+void BloodyOne(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, uint16_t pid, bool receiver) {
+    if (!Live() || poll::Taken(claimed, 0x1956, pid)) return;
+    auto cmd = Cols(all, 0x1956, pid, [](const HidInfo& c) {
+        return c.usagePage == 0xFF02 && c.usage == 1 && c.featureLength == 9 && (c.inputLength == 65 || c.inputLength == 64);
+    });
+    auto note = Cols(all, 0x1956, pid, [](const HidInfo& c) {
+        return c.usagePage == 0xFF01 && c.usage == 1 && c.inputLength == 8;
+    });
+    if (cmd.empty() || note.empty()) return;
+    Hid link(OpenCol(*cmd[0], true));
+    Hid ear(OpenCol(*note[0], true));
+    if (link.bad() || ear.bad()) return;
+    uint8_t model = 0;
+    if (receiver) {
+        std::vector<uint8_t> fw;
+        if (!SetFeat(link.h, *cmd[0], {0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F})) return;
+        int64_t end = NowMs() + 250;
+        bool got = false;
+        while (NowMs() < end) {
+            if (!ReadRep(link.h, 80, 65, fw)) break;
+            if (fw.size() >= 6 && fw[0] == 0x80) { got = true; break; }
+        }
+        if (!got || fw[5] == 0) { poll::Claim(claimed, 0x1956, pid); return; }
+        model = fw[4];
+    }
+    if (!SetFeat(link.h, *cmd[0], {0x00, 0x80, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80})) return;
+    int percent = -1;
+    bool charging = false;
+    int64_t end = NowMs() + 600;
+    while (NowMs() < end) {
+        std::vector<uint8_t> r;
+        if (!ReadRep(ear.h, 80, 8, r) || r.size() < 3 || r[0] != 0x06) continue;
+        if (r[1] == 0x56 && r[2] <= 100) { percent = r[2]; charging = r.size() > 3 && r[3] != 0; }
+        if (r[1] == 0x58 && r.size() > 2 && r[2] != 0) charging = true;
+        if (r[1] == 0x55 && r.size() > 2 && r[2] == 0xBB && percent >= 0) break;
+    }
+    if (percent < 0) { if (receiver) poll::Claim(claimed, 0x1956, pid); return; }
+    const wchar_t* name = BloodyName(model, receiver ? 0 : pid);
+    Hit(found, claimed, 0x1956, pid, std::wstring(L"bloody:") + Hex(receiver ? model : pid), name, L"mouse", percent, charging, receiver ? L"2.4 GHz" : L"USB");
+}
+
+void Bloody(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed) {
+    const uint16_t wired[] = {0x3065, 0x3066, 0x3067, 0x3068, 0x3046, 0x3047, 0x3050, 0x3051, 0x3078, 0x3079, 0x3080, 0x3081, 0x3117, 0x3118, 0x3154, 0x3082, 0x3083, 0x3084, 0x3085, 0x3115, 0x3116, 0x3139, 0x2149, 0x2150, 0x1149, 0x1150, 0x3165, 0x3172};
+    const uint16_t rx[] = {0x3031, 0x3064, 0x3088, 0x2088};
+    for (uint16_t pid : wired) BloodyOne(all, found, claimed, pid, false);
+    for (uint16_t pid : rx) BloodyOne(all, found, claimed, pid, true);
+}
+
 }  // namespace
+
+int XiaomiByte(const std::vector<uint8_t>& b) {
+    if (b.size() >= 5 && b[0] == 0x00 && b[1] == 0x16 && b[2] == 0x02 && b[3] == 0x01) return b[4];
+    if (b.size() >= 4 && b[0] == 0x16 && b[1] == 0x02 && b[2] == 0x01) return b[3];
+    return -1;
+}
+
+void Xiaomi(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed) {
+    for (uint16_t pid : { (uint16_t)0x5111, (uint16_t)0x5110 }) {
+        if (!Live() || poll::Taken(claimed, 0x2717, pid)) continue;
+        auto cols = Cols(all, 0x2717, pid, [](const HidInfo& c) {
+            return c.usagePage == 0xFFEF && c.usage == 0 && c.featureLength >= 64;
+        });
+        for (auto* col : cols) {
+            if (ContainsI(col->product, L"combo") || ContainsI(col->product, L"keyboard and mouse") || ContainsI(col->product, L"键鼠"))
+                continue;
+            Hid dev(OpenCol(*col, false));
+            if (dev.bad()) continue;
+            std::vector<uint8_t> tx(64);
+            tx[0] = 0x05;
+            tx[1] = 0x01;
+            tx[2] = 0x16;
+            if (!poll::SetFeature(dev.h, tx.data(), 64)) continue;
+            Sleep(50);
+            std::vector<uint8_t> rx;
+            bool hit = false;
+            for (int i = 0; i < 5 && Live(); i++) {
+                if (i) Sleep(50);
+                if (!poll::GetFeature(dev.h, 0x05, 64, rx) || rx.size() < 6) continue;
+                if ((rx[1] >> 4) == 1) continue;
+                if (rx[2] == 0x16 && rx[3] == 3 && rx[5] <= 100) hit = true;
+                break;
+            }
+            if (!hit) continue;
+            std::wstring name = col->product.empty() ? L"Xiaomi mouse" : col->product;
+            wchar_t key[32];
+            swprintf(key, 32, L"xiaomi-mouse:%X", pid);
+            Hit(found, claimed, 0x2717, pid, key, name, L"mouse", rx[5], rx[4] == 2, pid == 0x5110 ? L"USB" : L"2.4 GHz", rx[4] == 4);
+            break;
+        }
+    }
+    if (!Live() || poll::Taken(claimed, 0x2717, 0x50FC)) return;
+    auto cols = Cols(all, 0x2717, 0x50FC, [](const HidInfo& c) {
+        return poll::Iface(c.path) == 2 && c.usagePage == 0xFF03 && c.usage == 0 && c.inputLength == 33 && c.outputLength == 33;
+    });
+    if (cols.size() != 1) return;
+    Hid dev(OpenCol(*cols[0], true));
+    if (dev.bad()) return;
+    std::vector<uint8_t> body;
+    if (!Ask(dev.h, {0x00, 0x00, 0x16}, 33, 500, [](const std::vector<uint8_t>& b) {
+            int n = XiaomiByte(b);
+            return n >= 1 && n <= 100;
+        }, body))
+        return;
+    int percent = XiaomiByte(body);
+    std::wstring name = cols[0]->product.empty() ? L"Xiaomi mouse" : cols[0]->product;
+    Hit(found, claimed, 0x2717, 0x50FC, L"xiaomi-mouse:50FC", name, L"mouse", percent, false, L"2.4 GHz");
+}
 
 void MicePoll(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
     g_deadline = deadline;
@@ -3728,6 +3899,9 @@ void MicePoll(const std::vector<HidInfo>& all, std::vector<Device>& found, Claim
         catch (const std::exception& ex) { LogLine(std::string(name) + ": " + ex.what()); }
         catch (...) { LogLine(std::string(name) + " failed"); }
     };
+    run("xiaomi", [&] { Xiaomi(all, found, claimed); });
+    run("chimera", [&] { Chimera(all, found, claimed); });
+    run("bloody", [&] { Bloody(all, found, claimed); });
     run("keychron", [&] { Keychron(all, found, claimed); });
     run("cherry", [&] { Cherry(all, found, claimed); });
     run("wobkey", [&] { Wobkey(all, found, claimed); });

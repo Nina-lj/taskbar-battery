@@ -4,6 +4,7 @@
 #include <uxtheme.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -37,6 +38,13 @@ int64_t g_hiddenAt = 0;
 std::wstring g_open;
 std::wstring g_closed;
 std::vector<Target> g_targets;
+HWND g_edit = nullptr;
+HFONT g_editFont = nullptr;
+HBRUSH g_editBrush = nullptr;
+COLORREF g_editInk = RGB(0, 0, 0);
+COLORREF g_editPaper = RGB(255, 255, 255);
+std::wstring g_editKey;
+WNDPROC g_editProc = nullptr;
 
 REAL S(REAL v) { return v * g_dpi / 96.f; }
 
@@ -89,9 +97,11 @@ void DrawRow(Graphics& g, const Device& d, const RectF& row, const Palette& pal,
     REAL textX = tile.GetRight() + S(12);
     REAL textW = battery.X - S(12) - textX;
     std::wstring name = NameOf(d);
-    auto nameFont = FontFor(name, S(14));
-    Draw(g, name, *nameFont, Fade(pal.text, fade), RectF(textX, row.Y + S(9), textW, S(22)),
-        StringAlignmentNear, StringAlignmentCenter, true);
+    if (!(g_edit && d.key == g_editKey)) {
+        auto nameFont = FontFor(name, S(14));
+        Draw(g, name, *nameFont, Fade(pal.text, fade), RectF(textX, row.Y + S(9), textW, S(22)),
+            StringAlignmentNear, StringAlignmentCenter, true);
+    }
 
     std::wstring via = ViaText(d.via);
     std::wstring status = StatusText(d);
@@ -285,7 +295,18 @@ void Paint(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+void CloseEdit() {
+    if (g_edit) DestroyWindow(g_edit);
+    g_edit = nullptr;
+    g_editKey.clear();
+    if (g_editFont) DeleteObject(g_editFont);
+    g_editFont = nullptr;
+    if (g_editBrush) DeleteObject(g_editBrush);
+    g_editBrush = nullptr;
+}
+
 void Hide() {
+    CloseEdit();
     if (!g_fly || !IsWindowVisible(g_fly)) return;
     ShowWindow(g_fly, SW_HIDE);
     KillTimer(g_fly, 1);
@@ -325,6 +346,221 @@ void Act(int index) {
         Hide();
         ShowMenu(g_fly, at);
     }
+}
+
+int TextWidth(HDC hdc, const wchar_t* text, int n) {
+    if (n <= 0) return 0;
+    SIZE sz{};
+    GetTextExtentPoint32W(hdc, text, n, &sz);
+    return sz.cx;
+}
+
+void MoveCaret(HWND hwnd) {
+    if (GetFocus() != hwnd) return;
+    DWORD a = 0, b = 0;
+    SendMessageW(hwnd, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    if (a != b) {
+        HideCaret(hwnd);
+        return;
+    }
+    wchar_t text[128]{};
+    int n = GetWindowTextW(hwnd, text, 128);
+    if ((int)a > n) a = n;
+    HDC hdc = GetDC(hwnd);
+    HFONT old = g_editFont ? (HFONT)SelectObject(hdc, g_editFont) : nullptr;
+    LRESULT origin = SendMessageW(hwnd, EM_POSFROMCHAR, 0, 0);
+    int x = n == 0 ? 4 : (short)LOWORD(origin) + TextWidth(hdc, text, (int)a);
+    if (old) SelectObject(hdc, old);
+    ReleaseDC(hwnd, hdc);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    ShowCaret(hwnd);
+    SetCaretPos(x, (rc.bottom - (int)S(16)) / 2);
+}
+
+void PaintEdit(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    Graphics g(hdc);
+    g.SetCompositingMode(CompositingModeSourceCopy);
+    Color paper = g_dark ? Color(255, 32, 32, 32) : Color(255, 255, 255, 255);
+    Color ink = g_dark ? Color(255, 244, 244, 244) : Color(255, 20, 20, 20);
+    Color mark = g_dark ? Color(255, 58, 64, 72) : Color(255, 206, 214, 222);
+    SolidBrush bg(paper);
+    g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
+    Pen edge(g_dark ? Color(255, 120, 120, 120) : Color(255, 120, 120, 120), 1.f);
+    g.DrawRectangle(&edge, 0.f, 0.f, (REAL)rc.right - 1.f, (REAL)rc.bottom - 1.f);
+
+    wchar_t text[128]{};
+    int n = GetWindowTextW(hwnd, text, 128);
+    DWORD selA = 0, selB = 0;
+    SendMessageW(hwnd, EM_GETSEL, (WPARAM)&selA, (LPARAM)&selB);
+    if (selA > selB) std::swap(selA, selB);
+    if ((int)selA > n) selA = n;
+    if ((int)selB > n) selB = n;
+    HFONT old = g_editFont ? (HFONT)SelectObject(hdc, g_editFont) : nullptr;
+    LRESULT origin = SendMessageW(hwnd, EM_POSFROMCHAR, 0, 0);
+    int x = n == 0 ? 4 : (short)LOWORD(origin);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    int top = (rc.bottom - (int)tm.tmHeight) / 2;
+    if (top < 1) top = 1;
+    auto span = [&](int from, int to) { return TextWidth(hdc, text + from, to - from); };
+    if (selB > selA) {
+        int left = x + span(0, (int)selA);
+        int width = span((int)selA, (int)selB);
+        SolidBrush band(mark);
+        g.FillRectangle(&band, left, top - 1, width, (int)tm.tmHeight + 2);
+    }
+    if (old) SelectObject(hdc, old);
+    g.SetCompositingMode(CompositingModeSourceOver);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    Font font(L"Microsoft YaHei UI", S(13), FontStyleRegular, UnitPixel);
+    SolidBrush brush(ink);
+    RectF layout((REAL)x, 0, (REAL)rc.right - x, (REAL)rc.bottom);
+    StringFormat fmt(StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(text, n, &font, layout, &fmt, &brush);
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND && g_editBrush) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, g_editBrush);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PaintEdit(hwnd);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        if (wp == VK_RETURN) {
+            wchar_t buf[128]{};
+            GetWindowTextW(hwnd, buf, 128);
+            AliasPut(g_editKey, buf);
+        }
+        PostMessageW(GetParent(hwnd), WM_APP + 4, 0, 0);
+        return 0;
+    }
+    LRESULT result = CallWindowProcW(g_editProc, hwnd, msg, wp, lp);
+    bool choosing = msg == WM_MOUSEMOVE && (wp & MK_LBUTTON);
+    if (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_LBUTTONUP || msg == WM_SETFOCUS || choosing) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        MoveCaret(hwnd);
+    }
+    return result;
+}
+
+void BeginRename(const Target& row) {
+    CloseEdit();
+    Device device{};
+    for (auto& d : StripDevices())
+        if (d.key == row.key) device = d;
+    g_editKey = row.key;
+    int x = (int)(row.box.X + S(58));
+    int y = (int)(row.box.Y + S(8));
+    int w = (int)(row.box.Width - S(150));
+    int h = (int)S(24);
+    if (w < (int)S(80)) w = (int)S(80);
+    g_editInk = g_dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    g_editPaper = g_dark ? RGB(32, 32, 32) : RGB(255, 255, 255);
+    if (g_editBrush) DeleteObject(g_editBrush);
+    g_editBrush = CreateSolidBrush(g_editPaper);
+    g_edit = CreateWindowExW(0, L"EDIT", NameOf(device).c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, x, y, w, h, g_fly, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_edit) return;
+    SetWindowTheme(g_edit, L"", L"");
+    SendMessageW(g_edit, EM_SETLIMITTEXT, 64, 0);
+    g_editFont = CreateFontW(-(int)S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_editFont, TRUE);
+    g_editProc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
+    int length = GetWindowTextLengthW(g_edit);
+    SendMessageW(g_edit, EM_SETSEL, length, length);
+    SetFocus(g_edit);
+}
+
+void FollowMenu() {
+    using SetMode = int(WINAPI*)(int);
+    using Flush = void(WINAPI*)();
+    static HMODULE uxtheme = LoadLibraryW(L"uxtheme.dll");
+    if (!uxtheme) return;
+    static auto setMode = (SetMode)GetProcAddress(uxtheme, MAKEINTRESOURCEA(135));
+    static auto flush = (Flush)GetProcAddress(uxtheme, MAKEINTRESOURCEA(136));
+    if (setMode) setMode(SystemDark() ? 2 : 3);
+    if (flush) flush();
+}
+
+void RowMenu(const std::wstring& key) {
+    Device device{};
+    bool found = false;
+    for (auto& d : StripDevices())
+        if (d.key == key) { device = d; found = true; }
+    if (!found) return;
+    FollowMenu();
+    enum { kRename = 1, kMouse = 10, kKeyboard, kHeadset, kGamepad, kBluetooth, kDevice, kA10 = 20, kA15, kA20, kA30, kFollow, kReset = 30 };
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kRename, L"重命名");
+    HMENU icons = CreatePopupMenu();
+    AppendMenuW(icons, MF_STRING, kMouse, L"鼠标");
+    AppendMenuW(icons, MF_STRING, kKeyboard, L"键盘");
+    AppendMenuW(icons, MF_STRING, kHeadset, L"耳机");
+    AppendMenuW(icons, MF_STRING, kGamepad, L"手柄");
+    AppendMenuW(icons, MF_STRING, kBluetooth, L"蓝牙");
+    AppendMenuW(icons, MF_STRING, kDevice, L"通用设备");
+    std::wstring icon = IconOf(key);
+    if (icon.empty()) icon = device.kind;
+    UINT iconId = icon == L"mouse" ? kMouse : icon == L"keyboard" ? kKeyboard : icon == L"headset" ? kHeadset
+        : icon == L"gamepad" || icon == L"dualsense" || icon == L"xbox" || icon == L"controller" ? kGamepad
+        : icon == L"bluetooth" ? kBluetooth : icon == L"device" ? kDevice : 0;
+    if (iconId) CheckMenuRadioItem(icons, kMouse, kDevice, iconId, MF_BYCOMMAND);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)icons, L"图标");
+    HMENU alert = CreatePopupMenu();
+    AppendMenuW(alert, MF_STRING, kA10, L"10%");
+    AppendMenuW(alert, MF_STRING, kA15, L"15%");
+    AppendMenuW(alert, MF_STRING, kA20, L"20%");
+    AppendMenuW(alert, MF_STRING, kA30, L"30%");
+    AppendMenuW(alert, MF_STRING, kFollow, L"跟随全局");
+    if (!AlertCustom(key)) CheckMenuRadioItem(alert, kA10, kFollow, kFollow, MF_BYCOMMAND);
+    else {
+        int n = AlertFor(key);
+        UINT id = n == 10 ? kA10 : n == 15 ? kA15 : n == 20 ? kA20 : n == 30 ? kA30 : 0;
+        if (id) CheckMenuRadioItem(alert, kA10, kFollow, id, MF_BYCOMMAND);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)alert, L"这台的阈值");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kReset, L"恢复默认");
+    POINT at;
+    GetCursorPos(&at);
+    SetForegroundWindow(g_fly);
+    UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at.x, at.y, g_fly, nullptr);
+    PostMessageW(g_fly, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd == kRename) {
+        for (auto& t : g_targets)
+            if (t.zone == Zone::Row && t.key == key) BeginRename(t);
+    } else if (cmd == kMouse) IconPut(key, L"mouse");
+    else if (cmd == kKeyboard) IconPut(key, L"keyboard");
+    else if (cmd == kHeadset) IconPut(key, L"headset");
+    else if (cmd == kGamepad) IconPut(key, L"gamepad");
+    else if (cmd == kBluetooth) IconPut(key, L"bluetooth");
+    else if (cmd == kDevice) IconPut(key, L"device");
+    else if (cmd == kA10) AlertPut(key, 10);
+    else if (cmd == kA15) AlertPut(key, 15);
+    else if (cmd == kA20) AlertPut(key, 20);
+    else if (cmd == kA30) AlertPut(key, 30);
+    else if (cmd == kFollow) AlertPut(key, 0);
+    else if (cmd == kReset) {
+        AliasPut(key, L"");
+        IconPut(key, L"");
+        AlertPut(key, 0);
+    }
+    if (cmd && cmd != kRename && g_fly) InvalidateRect(g_fly, nullptr, FALSE);
+    if (cmd && cmd != kRename) StripRepaint();
 }
 
 int TargetAt(LPARAM lp) {
@@ -386,9 +622,26 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_APP + 4:
+        CloseEdit();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        StripRepaint();
+        return 0;
+    case WM_RBUTTONUP: {
+        int hit = TargetAt(lp);
+        if (hit >= 0 && g_targets[hit].zone == Zone::Row) RowMenu(g_targets[hit].key);
+        return 0;
+    }
     case WM_PAINT:
         Paint(hwnd);
         return 0;
+    case WM_CTLCOLOREDIT:
+        if ((HWND)lp == g_edit && g_editBrush) {
+            SetTextColor((HDC)wp, g_editInk);
+            SetBkColor((HDC)wp, g_editPaper);
+            return (LRESULT)g_editBrush;
+        }
+        break;
     case WM_ERASEBKGND:
         return 1;
     }
@@ -405,7 +658,7 @@ void Create() {
     wc.lpszClassName = L"TaskbarBatteryFlyout";
     if (OsBuild() < 22000) wc.style = CS_DROPSHADOW;
     RegisterClassExW(&wc);
-    g_fly = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"设备电量", WS_POPUP,
+    g_fly = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"设备电量", WS_POPUP | WS_CLIPCHILDREN,
         0, 0, 10, 10, nullptr, nullptr, wc.hInstance, nullptr);
 }
 

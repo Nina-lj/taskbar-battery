@@ -151,7 +151,7 @@ struct Link {
 };
 
 void Publish(std::vector<Device>& found, ClaimSet& claimed, uint16_t vid, uint16_t pid, const Device& d) {
-    poll::Add(found, claimed, vid, pid, d.key, d.name, d.kind, d.percent, d.charging, d.via, d.full);
+    poll::Add(found, claimed, vid, pid, d.key, d.name, d.kind, d.percent, d.charging, d.via, d.full, d.live);
 }
 
 // ---- Logitech HID++ ----------------------------------------------------------------------------
@@ -365,6 +365,23 @@ struct Hidpp {
     }
 };
 
+struct LogiKeep {
+    uint16_t pid = 0;
+    std::wstring suffix;
+    uint8_t index = 0;
+    Device device;
+};
+std::vector<LogiKeep> g_logi;
+
+void RememberLogi(uint16_t pid, const std::wstring& suffix, uint8_t index, const Device& device) {
+    for (auto& row : g_logi)
+        if (row.pid == pid && row.suffix == suffix && row.index == index) {
+            row.device = device;
+            return;
+        }
+    g_logi.push_back({pid, suffix, index, device});
+}
+
 bool PollLogitech(uint16_t pid, const std::vector<const HidInfo*>& shorts, const std::vector<const HidInfo*>& longs,
     const std::wstring& suffix, bool passthrough, std::vector<Device>& found, ClaimSet& claimed) {
     if (shorts.empty() && longs.empty()) return false;
@@ -418,6 +435,7 @@ bool PollLogitech(uint16_t pid, const std::vector<const HidInfo*>& shorts, const
             device.percent = percent;
             device.charging = charging;
             device.full = full;
+            RememberLogi(pid, suffix, index, device);
             Publish(found, claimed, 0x046D, pid, device);
             any = true;
         } else if (ping == 0 && err == 0x01) {
@@ -432,9 +450,21 @@ bool PollLogitech(uint16_t pid, const std::vector<const HidInfo*>& shorts, const
             device.charging = charging;
             device.live = true;
             device.via = L"罗技接收器";
+            RememberLogi(pid, suffix, index, device);
             Publish(found, claimed, 0x046D, pid, device);
             any = true;
         }
+    }
+    for (auto& row : g_logi) {
+        if (row.pid != pid || row.suffix != suffix || row.device.percent < 0) continue;
+        bool fresh = false;
+        for (auto& have : found)
+            if (have.key == row.device.key) fresh = true;
+        if (fresh) continue;
+        Device asleep = row.device;
+        asleep.live = false;
+        Publish(found, claimed, 0x046D, pid, asleep);
+        any = true;
     }
     return any;
 }
@@ -482,6 +512,13 @@ void ReadLogitech(const std::vector<HidInfo>& all, std::vector<Device>& found, C
         }
         if (any) poll::Claim(claimed, 0x046D, pid);
     }
+    for (auto it = g_logi.begin(); it != g_logi.end();) {
+        bool present = false;
+        for (auto pid : pids)
+            if (pid == it->pid) present = true;
+        if (!present) it = g_logi.erase(it);
+        else ++it;
+    }
 }
 
 // ---- Razer --------------------------------------------------------------------------------------
@@ -492,7 +529,9 @@ struct RazerSlot {
     bool active;
 };
 
-bool RazerCommand(HANDLE link, uint8_t tid, uint8_t cls, uint8_t id, uint8_t size, std::vector<uint8_t>& args, uint8_t first = 0) {
+enum class Rz { Ok, Offline, Unsupported, NoReply };
+
+Rz RazerCommand(HANDLE link, uint8_t tid, uint8_t cls, uint8_t id, uint8_t size, std::vector<uint8_t>& args, uint8_t first = 0) {
     args.clear();
     uint8_t rep[91] = {};
     uint8_t* body = rep + 1;
@@ -504,9 +543,14 @@ bool RazerCommand(HANDLE link, uint8_t tid, uint8_t cls, uint8_t id, uint8_t siz
     uint8_t crc = 0;
     for (int i = 2; i < 88; ++i) crc ^= body[i];
     body[88] = crc;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        if (!poll::SetFeature(link, rep, 91)) return false;
-        ::Sleep(attempt == 0 ? 15 : 40);
+    bool slotQuery = cls == 0x00 && id == 0xBF;
+    bool send = true;
+    Rz result = Rz::NoReply;
+    for (int attempt = 0; attempt < (slotQuery ? 4 : 8); ++attempt) {
+        if (send && !poll::SetFeature(link, rep, 91)) return Rz::NoReply;
+        ::Sleep(slotQuery ? 5 : (attempt == 0 ? 15 : 40));
+        send = true;
+        result = Rz::NoReply;
         std::vector<uint8_t> resp;
         if (!poll::GetFeature(link, 0, 91, resp) || resp.size() < 91) continue;
         const uint8_t* answer = resp.data() + 1;
@@ -515,20 +559,21 @@ bool RazerCommand(HANDLE link, uint8_t tid, uint8_t cls, uint8_t id, uint8_t siz
         if (answer[1] != tid || answer[2] != 0 || answer[3] != 0 || answer[4] != 0 || answer[5] != size ||
             answer[6] != cls || answer[7] != id || answer[88] != check)
             continue;
-        if (answer[0] == 0x01) continue;
+        if (answer[0] == 0x01) { send = false; continue; }
         if (answer[0] == 0x02) {
-            args.assign(answer + 8, answer + 8 + 80);
-            return true;
+            args.assign(answer + 8, answer + 88);
+            return Rz::Ok;
         }
-        if (answer[0] == 0x03 || answer[0] == 0x05) return false;
+        if (answer[0] == 0x04) { result = Rz::Offline; continue; }
+        if (answer[0] == 0x03 || answer[0] == 0x05) return Rz::Unsupported;
     }
-    return false;
+    return result;
 }
 
 bool RazerSlots(HANDLE link, std::vector<RazerSlot>& slots) {
     slots.clear();
     std::vector<uint8_t> args;
-    if (!RazerCommand(link, 0x1F, 0x00, 0xBF, 0x31, args, 0x10) || args.size() < 7 || args[0] != 2) return false;
+    if (RazerCommand(link, 0x1F, 0x00, 0xBF, 0x31, args, 0x10) != Rz::Ok || args.size() < 7 || args[0] != 2) return false;
     if (args[1] > 1 || args[4] > 1) return false;
     uint16_t a = (uint16_t)((args[2] << 8) | args[3]);
     uint16_t b = (uint16_t)((args[5] << 8) | args[6]);
@@ -538,49 +583,91 @@ bool RazerSlots(HANDLE link, std::vector<RazerSlot>& slots) {
     return true;
 }
 
+bool Basilisk(uint16_t pid) { return pid == 0x0086 || pid == 0x0088 || pid == 0x007E; }
+
+std::wstring RazerTitle(uint16_t pid, const std::wstring& product, bool mouse) {
+    if (Basilisk(pid)) return L"Basilisk Ultimate";
+    if (!product.empty() && product != L"Razer 鼠标" && product != L"Razer 键盘") return product;
+    return mouse ? L"Razer 鼠标" : L"Razer 键盘";
+}
+
+struct RazerLast { Device device; std::wstring path; };
+std::vector<RazerLast> g_razer;
+
+void RememberRazer(const std::wstring& path, const Device& device) {
+    for (auto& row : g_razer)
+        if (row.device.key == device.key) { row.path = path; row.device = device; return; }
+    g_razer.push_back({device, path});
+}
+
 void ReadRazer(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline) {
+    for (auto it = g_razer.begin(); it != g_razer.end();) {
+        bool present = false;
+        for (auto& col : all)
+            if (col.path == it->path) present = true;
+        if (present) { ++it; continue; }
+        it = g_razer.erase(it);
+    }
     for (auto& col : all) {
         if (col.vid != 0x1532 || col.featureLength != 91) continue;
         if (!Live(deadline)) return;
         Link link;
         if (!link.Open(col, false)) continue;
+        std::vector<uint8_t> args;
         std::vector<RazerSlot> slots;
+        bool published = false;
         if (RazerSlots(link.h, slots)) {
             for (auto& slot : slots) {
-                if (!slot.active) continue;
-                std::vector<uint8_t> args;
-                if (!RazerCommand(link.h, slot.tid, 0x07, 0x80, 0x02, args) || args.size() < 2) continue;
+                Rz got = slot.active ? RazerCommand(link.h, slot.tid, 0x07, 0x80, 0x02, args) : Rz::Offline;
+                if (got != Rz::Ok || args.size() < 2) continue;
                 std::vector<uint8_t> ch;
-                bool charging = RazerCommand(link.h, slot.tid, 0x07, 0x84, 0x02, ch) && ch.size() > 1 && ch[1] == 1;
+                bool charging = RazerCommand(link.h, slot.tid, 0x07, 0x84, 0x02, ch) == Rz::Ok && ch.size() > 1 && ch[1] == 1;
                 Device device;
                 device.key = L"razer:" + Hex4(slot.pid);
-                device.name = slot.tid == 0x1F ? L"Razer 鼠标" : L"Razer 键盘";
+                device.name = RazerTitle(Basilisk(col.pid) ? col.pid : slot.pid, L"", slot.tid == 0x1F);
                 device.kind = slot.tid == 0x1F ? L"mouse" : L"keyboard";
                 device.percent = Clamp((args[1] * 100 + 127) / 255);
                 device.charging = charging;
                 device.live = true;
-                device.via = L"雷蛇接收器";
+                device.via = slot.pid == 0x0086 || col.pid == 0x0086 ? L"USB" : L"雷蛇接收器";
+                RememberRazer(col.path, device);
                 Publish(found, claimed, col.vid, col.pid, device);
+                published = true;
             }
-            poll::Claim(claimed, col.vid, col.pid);
-            continue;
+            if (published) {
+                poll::Claim(claimed, col.vid, col.pid);
+                continue;
+            }
         }
         uint8_t tids[] = {0x1F, 0x3F, 0xFF, 0x08, 0x9F};
+        bool offline = false;
         for (uint8_t tid : tids) {
-            std::vector<uint8_t> args;
-            if (!RazerCommand(link.h, tid, 0x07, 0x80, 0x02, args) || args.size() < 2) continue;
+            Rz got = RazerCommand(link.h, tid, 0x07, 0x80, 0x02, args);
+            if (got == Rz::Offline) { offline = true; continue; }
+            if (got != Rz::Ok || args.size() < 2) continue;
             std::vector<uint8_t> ch;
-            bool charging = RazerCommand(link.h, tid, 0x07, 0x84, 0x02, ch) && ch.size() > 1 && ch[1] == 1;
-            std::wstring name = !col.product.empty() ? col.product : std::wstring(L"Razer 设备");
+            bool charging = RazerCommand(link.h, tid, 0x07, 0x84, 0x02, ch) == Rz::Ok && ch.size() > 1 && ch[1] == 1;
+            std::wstring name = RazerTitle(col.pid, col.product, KindOf(col.product) != L"keyboard");
             Device device;
             device.key = L"razer:" + Hex4(col.pid);
             device.name = name;
-            device.kind = KindOf(name);
+            device.kind = Basilisk(col.pid) ? L"mouse" : KindOf(name);
             device.percent = Clamp((args[1] * 100 + 127) / 255);
             device.charging = charging;
             device.live = true;
-            device.via = L"雷蛇接收器";
+            device.via = col.pid == 0x0086 ? L"USB" : L"雷蛇接收器";
+            RememberRazer(col.path, device);
             Publish(found, claimed, col.vid, col.pid, device);
+            poll::Claim(claimed, col.vid, col.pid);
+            published = true;
+            break;
+        }
+        if (published || !offline) continue;
+        for (auto& row : g_razer) {
+            if (row.path != col.path || row.device.kind != L"mouse") continue;
+            Device asleep = row.device;
+            asleep.live = false;
+            Publish(found, claimed, col.vid, col.pid, asleep);
             poll::Claim(claimed, col.vid, col.pid);
             break;
         }
@@ -1073,6 +1160,25 @@ bool HyperAlpha(HANDLE link, const HidInfo& col, Device& device) {
     return true;
 }
 
+bool HyperHaste1(HANDLE link, const HidInfo& col, Device& device) {
+    if (col.usagePage != 0xFF00 || col.usage != 1 || col.inputLength < 65 || col.outputLength < 65) return false;
+    uint8_t req[] = {0x00, 0x51};
+    std::vector<uint8_t> level;
+    if (!poll::Ask(link, req, 2, col.outputLength, 800,
+            [](const std::vector<uint8_t>& b) { return b.size() >= 6 && b[0] == 0x51; }, level))
+        return false;
+    if (level[4] < 1 || level[4] > 100) return true;
+    device.key = L"hyperx:" + Hex4(col.pid);
+    device.name = L"HyperX Pulsefire Haste Wireless";
+    device.kind = L"mouse";
+    device.percent = level[4];
+    device.charging = level[5] == 0x01 || level[5] == 0x02;
+    device.full = level[5] == 0x02;
+    device.live = true;
+    device.via = col.pid == 0x028E ? L"2.4 GHz" : L"USB";
+    return true;
+}
+
 bool HyperHaste(HANDLE link, const HidInfo& col, Device& device) {
     uint8_t req[] = {0x50, 0x02};
     std::vector<uint8_t> level;
@@ -1105,6 +1211,7 @@ bool Hyper(const HidInfo& col, Device& device) {
     if (col.vid == 0x03F0 && (col.pid == 0x0696 || col.pid == 0x018B || col.pid == 0x0C8C) && col.usagePage == 0xFF90)
         return HyperCloud2(link.h, col, device);
     if (col.vid == 0x03F0 && col.pid == 0x098D) return HyperAlpha(link.h, col, device);
+    if (col.vid == 0x03F0 && (col.pid == 0x028E || col.pid == 0x048E)) return HyperHaste1(link.h, col, device);
     if (col.vid == 0x03F0 && (col.pid == 0x0AB5 || col.pid == 0x0D97 || col.pid == 0x0F98 || col.pid == 0x0DA0 || col.pid == 0x06BF))
         return HyperHaste(link.h, col, device);
     return false;

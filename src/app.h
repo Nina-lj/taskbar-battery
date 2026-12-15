@@ -58,7 +58,7 @@ bool Taken(const ClaimSet& claimed, uint16_t vid, uint16_t pid);
 void Claim(ClaimSet& claimed, uint16_t vid, uint16_t pid);
 void Add(std::vector<Device>& found, ClaimSet& claimed, uint16_t vid, uint16_t pid,
     const std::wstring& key, const std::wstring& name, const std::wstring& kind,
-    int percent, bool charging, const std::wstring& via, bool full = false);
+    int percent, bool charging, const std::wstring& via, bool full = false, bool live = true);
 HANDLE Open(const HidInfo& col, bool overlapped);
 void Close(HANDLE handle);
 bool Write(HANDLE handle, const uint8_t* req, int reqLen, int outputLength);
@@ -103,7 +103,23 @@ AppSettings& Cfg();
 void LoadSettings();
 void SaveSettings();
 std::wstring NameOf(const Device& device);
+std::wstring IconOf(const std::wstring& key);
+void AliasPut(const std::wstring& key, const std::wstring& name);
+void IconPut(const std::wstring& key, const std::wstring& kind);
 int AlertFor(const std::wstring& key);
+void AlertPut(const std::wstring& key, int percent);
+bool AlertCustom(const std::wstring& key);
+int64_t UpdateSeen();
+void UpdateSeenSet(int64_t unix);
+
+constexpr UINT kSnapshotMsg = WM_APP + 2;
+constexpr UINT kUpdateMsg = WM_APP + 3;
+void AlertsOnSnapshot();
+void UpdateCheck(bool manual);
+void UpdateInstall();
+void UpdatePump();
+bool UpdateReady();
+std::wstring UpdateOffer();
 bool StartupEnabled();
 void StartupSet(bool on);
 
@@ -118,6 +134,7 @@ std::vector<Device> ReadSora();
 std::vector<Device> ReadDualSense();
 std::vector<Device> ReadXbox();
 std::vector<Device> ReadBluetoothDevices();
+std::vector<Device> ReadBleBattery(int64_t deadline);
 void VendorsRead(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline);
 void CatalogRun(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline);
 void MicePoll(const std::vector<HidInfo>& all, std::vector<Device>& found, ClaimSet& claimed, int64_t deadline);
